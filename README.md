@@ -6,8 +6,9 @@
 | :--- | :--- | :--- |
 | **TurboACC 网络加速** | `chenmozhijin/turboacc` 官方 `add_turboacc.sh --no-sfe`，BBR + flow offload + fullcone（保留官方 952 内核补丁）；给 `sync-overlay.sh` 打幂等 guard 跳过 firewall4/netifd 补丁冲突 | `DIY_TURBOACC=1` |
 | **UPnP** | 官方 feeds 的 `miniupnpd` + `luci-app-upnp` + 中文包 | `DIY_UPNP=1` |
+| **无线驱动保障** | 编译期 `force_pkg` 把 `kmod-rtl-ax-ap` / `wifi-scripts` / `wpad-mbedtls` / `iw` / `iwinfo` / `wireless-regdb` 编入（不改无线配置） | `DIY_WLAN_DRIVERS=1` |
 
-> **WiFi 无需 DIY**：上游 0.9.1-beta 更新日志已明确「双频 Wi-Fi 默认开启」——全新安装或恢复出厂后，`PonWRT-2.4G` / `PonWRT-5G` 均默认启用，WPA2，初始密码 `88888888`。因此本项目**不再**注入任何开机开启/改加密的 uci-defaults，无线行为完全沿用上游默认。保留配置升级会沿用已有无线设置。
+> **WiFi 的配置沿用上游，但驱动必须 DIY 保证编入**：上游 0.9.1-beta 更新日志明确「双频 Wi-Fi 默认开启」——全新安装或恢复出厂后，`PonWRT-2.4G` / `PonWRT-5G` 均默认启用，WPA2，初始密码 `88888888`。因此本项目**不注入**任何改 disabled/加密的 uci-defaults，无线配置完全沿用上游。但固件里必须编入 `kmod-rtl-ax-ap` / `wifi-scripts` / `wpad-mbedtls`——缺了它们 LuCI 连「网络 → 无线」菜单都不显示、也没有无线信号（2026-12-01 实测踩坑，详见第三节）。
 
 另有一项**编译修复**（非可选功能）：补齐上游 `config-6.18` 漏写的 `CONFIG_LEDS_TRIGGER_TYFZA1_USB=m`，这是之前 `target/linux` 阶段编译失败的根因（详见第三节）。
 
@@ -85,9 +86,27 @@
 
 修复：自检改用「符号前缀 + 变体后缀」正则 `^CONFIG_PACKAGE_<sym>(-...)?=[ym]$`，只认选中形式、排除 `is not set`，并接受模块 `=m`。判据以"符号是否选中"为主，apk 产物仅作提示（内建/合并变体时可能没有独立 apk）。
 
-> 本次改动移除了无线相关自检（`kmod-rtl-ax-ap` / `wifi-scripts` / 无线脚本）——这些已由上游默认开启 WiFi 保证，不再属于 DIY 注入范围。
+> 本次改动移除了「改无线配置的 uci-defaults 脚本」及其自检，但**保留并恢复**了无线驱动包的编入与自检（见下节）。
 
-## 四、两个功能是怎么集成进去的
+### 3）编译成功但刷机后没有无线菜单 / 无信号（2026-12-01 实测，已修正）
+
+上一版把「开机开启无线」的 uci-defaults 删掉时，**连同无线驱动的 `force_pkg` 一起删了**，误以为"上游默认开启 WiFi = 不需要管无线"。结果固件能编译、能刷机、能进后台，但：
+
+- LuCI「网络」下**没有「无线」菜单**；
+- 恢复出厂后仍不显示，没有 WiFi 信号。
+
+根因：上游 0.9.1-beta 的「默认开启 WiFi」只是**配置层面**——`03_wireless` 预设了 `PonWRT-2.4G` / `PonWRT-5G`（WPA2 / `88888888`），首次开机 radio 默认启用；但它**不负责把无线栈编进固件**。而：
+
+- `kmod-rtl-ax-ap`：无线硬件驱动，缺它系统里没有 wlan 设备；
+- `wifi-scripts`：提供 `/sbin/wifi`，LuCI 无线菜单靠它渲染；
+- `wpad-mbedtls`：hostapd，上游 `99-tyfza1-platform-packages` 把它列为必需包（缺失会 `exit 1`）；
+- `iw` / `iwinfo` / `wireless-regdb`：扫描、速率、国家码。
+
+缺这些包时，即使 `03_wireless` 配置正确，也"无设备可配"，菜单自然消失。
+
+**修复**：`diy-part.sh` 新增第 2b 段，用 `force_pkg` 编译期强制编入整套无线栈（默认 `DIY_WLAN_DRIVERS=1`），**不写任何 uci-defaults、不改 disabled、不改加密**；workflow 的 Verify 同步加回 `kmod-rtl-ax-ap` / `wifi-scripts` / `wpad-mbedtls` 检查，杜绝再次编出"无无线固件"。
+
+## 四、功能是怎么集成进去的
 
 ### TurboACC
 
@@ -117,7 +136,7 @@ fi # DIY-TURBOACC-GUARD
 
 ## 五、上游版本更新后如何跟进
 
-上游从 0.9.0-beta 更新到 0.9.1-beta 时，DIY 层仍能工作，因为两个功能都是**构建期注入**，不依赖上游源码内部实现。跟进步骤：
+上游从 0.9.0-beta 更新到 0.9.1-beta 时，DIY 层仍能工作，因为各功能都是**构建期注入**，不依赖上游源码内部实现。跟进步骤：
 
 1. **同步基础文件**：从上游 main 重新拉取 `configs/feeds.conf`、`port/scripts/sync-overlay.sh`、各 `scripts/test_*.py`（若上游新增了校验脚本，workflow 的 Verify 段相应补齐）。
 2. **更新基线 config**：`configs/tyfza1-diy.config` 的 target / 内核 / 设备包段对齐上游新的 `tyfza1-boot.config`。
@@ -126,7 +145,7 @@ fi # DIY-TURBOACC-GUARD
    - **TurboACC guard 定位串**：脚本靠 `mkdir -p "$TREE/package/network/config/firewall4/patches"` 和 `120-netifd-interface-topology.patch` 定位插入点。若上游 `sync-overlay.sh` 改了这两处，guard 会打印 `NOBLOCK`/`NOEND` 并跳过 → 编译 firewall4 可能报 patch 失败。届时按新文本更新 Python 段的两个匹配串。
 4. **重新打 tag 触发编译**，按下方清单自检。
 
-> WiFi 由上游负责，无需跟进——只要上游保持"默认开启 WiFi"这一行为（0.9.1-beta 更新日志已确认），DIY 层无需任何无线相关改动。
+> WiFi 的**配置**由上游负责，无需跟进——只要上游保持"默认开启 WiFi"这一行为（0.9.1-beta 更新日志已确认），DIY 层不改无线配置。但无线**驱动包**的编入要跟进：若上游 `DEVICE_PACKAGES` 调整或无线驱动改名，需同步更新第 2b 段的 `force_pkg` 包名，否则会重演"无无线菜单"问题。
 
 > 最省事的做法：直接 fork `papatuoni/PonWRT-TYFZA1`，上游更新后在该 fork 上 `git fetch upstream && git rebase upstream/main diy`，冲突通常只在 workflow 文件；DIY 文件基本不用改。
 

@@ -7,12 +7,15 @@
 #   1b.补齐内核符号：把 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 写进 overlay config-6.18
 #      （上游漏写，非交互 syncconfig 撞 (NEW) → target/linux 编译失败）
 #   2. UPnP：miniupnpd + luci-app-upnp（官方 feeds）
+#   2b.无线驱动：确保 kmod-rtl-ax-ap / wifi-scripts / wpad-mbedtls 等编入固件
+#      （否则 LuCI 不显示无线菜单、没有无线信号；这是编译期包，不是改配置）
 #   3. TurboACC：chenmozhijin/turboacc 官方 add_turboacc.sh，--no-sfe
 #      （BBR + flow offload + fullcone），并给 sync-overlay.sh 注入幂等 guard
 #
 # 注意：上游 0.9.1-beta 起双频 WiFi 已默认开启（PonWRT-2.4G / PonWRT-5G，
-#       WPA2 密码 88888888），故本脚本不再注入任何「开机开启 / 改加密」的
-#       uci-defaults，无线行为完全沿用上游默认。
+#       WPA2 密码 88888888）。本脚本【不注入】任何改 disabled / 加密的
+#       uci-defaults，无线配置完全沿用上游默认；但【必须】把无线驱动与
+#       wifi-scripts 编进固件，否则 LuCI 连无线菜单都不显示。
 #
 # 运行位置：仓库根目录（workflow 里在 sources/openwrt 备好之后调用）
 # 调用时机：feeds update 之后、port/scripts/build.sh 之前
@@ -22,6 +25,7 @@
 # 开关（workflow env 或本地 export）：
 #   DIY_TURBOACC=1   装载 TurboACC（默认 1）
 #   DIY_UPNP=1       装载 UPnP（默认 1）
+#   DIY_WLAN_DRIVERS=1 强制编入无线驱动/wifi-scripts（默认 1；关掉会导致无线菜单消失）
 #   DIY_LAN_IP       默认 LAN IP（默认 192.168.1.1，留空不改）
 #   DIY_CONFIG       可选：仓库内的自定义 .config 相对路径
 # ============================================================================
@@ -32,6 +36,7 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 DIY_TURBOACC="${DIY_TURBOACC:-1}"
 DIY_UPNP="${DIY_UPNP:-1}"
+DIY_WLAN_DRIVERS="${DIY_WLAN_DRIVERS:-1}"
 DIY_LAN_IP="${DIY_LAN_IP:-192.168.1.1}"
 DIY_CONFIG="${DIY_CONFIG:-}"
 
@@ -47,7 +52,7 @@ die()  { printf '\033[1;31m[DIY-ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 info "源码树: $TREE"
 info "仓库根: $REPO_ROOT"
-info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP（WiFi 沿用上游 0.9.1-beta 默认开启，DIY 不干预）"
+info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wlan_drivers=$DIY_WLAN_DRIVERS（WiFi 配置沿用上游默认，DIY 只保证驱动编入）"
 
 # ---------------------------------------------------------------- 1. 准备 .config
 # sync-overlay.sh：TYFZA1_CONFIG 非空→覆盖；为空且 .config 非空→保留。
@@ -140,6 +145,22 @@ else
   info "UPnP 已关闭"
 fi
 
+# ------------------------------------------------------------ 2b. 无线驱动/工具（编译期编入）
+# 上游 0.9.1-beta 的 WiFi 默认开启是指【配置层面】（03_wireless 预设 SSID/密码，
+# 首次开机 radio 默认启用），但前提是固件里得有无线栈：
+#   - kmod-rtl-ax-ap：无线硬件驱动，缺它系统里根本没有 wlan 设备
+#   - wifi-scripts  ：提供 /sbin/wifi，LuCI「网络 → 无线」菜单靠它渲染
+#   - wpad-mbedtls  ：hostapd 提供 AP 功能（上游 99 脚本把它列为必需包，缺失会 exit 1）
+#   - iw / iwinfo / wireless-regdb：扫描、速率、国家码
+# 上一版误把这一段当成"改开机 WiFi"删掉了，结果编译出的固件没有无线菜单。
+# 这里只做【编译期编包】，不写任何 uci-defaults、不改 disabled、不改加密。
+if [ "$DIY_WLAN_DRIVERS" = 1 ]; then
+  force_pkg kmod-rtl-ax-ap wifi-scripts wpad-mbedtls wireless-regdb iw iwinfo
+  info "无线驱动/工具已编入（kmod-rtl-ax-ap + wifi-scripts + wpad-mbedtls，配置沿用上游默认）"
+else
+  warn "DIY_WLAN_DRIVERS=0：无线驱动未强制编入，确认上游 DEVICE_PACKAGES 已覆盖"
+fi
+
 # ---------------------------------------------------------------- 3. TurboACC
 # --no-sfe：上游已有原生 flowtable 硬件加速，再叠 SFE 抢同一条路径。
 #
@@ -207,8 +228,9 @@ info "DIY 注入完成。接下来 build.sh -> sync-overlay -> prepare_luci_feed
 cat <<'EOF'
 
 自检清单（编译后可在固件里核对）：
-  1) 无线：上游 0.9.1-beta 已默认开启双频 WiFi（PonWRT-2.4G / PonWRT-5G，
-     WPA2 密码 88888888），DIY 不改动任何无线配置
+  1) 无线：LuCI「网络」下必须能看到「无线」子菜单；上游 0.9.1-beta 默认开启
+     双频 WiFi（PonWRT-2.4G / PonWRT-5G，WPA2 密码 88888888），DIY 不改配置，
+     但 kmod-rtl-ax-ap / wifi-scripts / wpad-mbedtls 必须编入（否则无菜单/无信号）
   2) LuCI「服务 -> TurboACC 网络加速」：BBR / flow offload / FULLCONE 可用
   3) LuCI「服务 -> UPnP」：miniupnpd 已安装（默认未启用，需在界面勾选开启）
   4) rootfs.squashfs 硬上限 33648640 字节；若超限，先关 UPnP 或 TurboACC fullcone
