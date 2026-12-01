@@ -1,221 +1,121 @@
-<div align="center">
+# PonWRT-TYFZA1 DIY 云编译项目
 
-# PonWRT-TYFZA1
+基于上游 [LeoooChen/PonWRT-TYFZA1](https://github.com/LeoooChen/PonWRT-TYFZA1)（`main` / 0.9.x）的云编译改造层，只做**构建期注入**，不改上游源码逻辑。集成三个上游没有的功能：
 
-**天翼 TYFZA1 光猫的原生 OpenWrt 固件 · v0.9.1-beta**
+| 功能 | 实现方式 | 开关 |
+| :--- | :--- | :--- |
+| **TurboACC 网络加速** | `chenmozhijin/turboacc` 官方 `add_turboacc.sh --no-sfe`，BBR + flow offload + fullcone；给 `sync-overlay.sh` 打幂等 guard 跳过 firewall4/netifd 补丁冲突 | `DIY_TURBOACC=1` |
+| **UPnP** | 官方 feeds 的 `miniupnpd` + `luci-app-upnp` + 中文包 | `DIY_UPNP=1` |
+| **开机默认开启无线** | 往 overlay 注入 uci-defaults，首次开机把 2.4G/5G 的 `disabled` 显式置 0 | `DIY_WIFI_ON=1` |
 
-PON 光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机型兼容
+> 上游原本已把 SSID（`TYFZA1-2.4G` / `TYFZA1-5G`，密码 `88888888`）和 country=CN 写进 `board.d/03_wireless`，但无线 radio 的 `disabled` 默认仍是 1（关闭）。本项目补的正是"开机自动把 disabled 改成 0"这一步。
 
-<p>
-  <a href="https://github.com/LeoooChen/PonWRT-TYFZA1/releases"><img src="https://img.shields.io/github/v/release/LeoooChen/PonWRT-TYFZA1?include_prereleases&amp;label=release&amp;color=0f766e" alt="Latest Release"></a>
-  <a href="https://github.com/LeoooChen/PonWRT-TYFZA1/actions/workflows/build-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/LeoooChen/PonWRT-TYFZA1/build-release.yml?label=build" alt="Build Status"></a>
-  <img src="https://img.shields.io/badge/Linux-6.18-1d4ed8" alt="Linux 6.18">
-  <a href="COPYING"><img src="https://img.shields.io/badge/license-GPL--2.0-blue" alt="License: GPL-2.0"></a>
-</p>
+## 一、文件结构
 
-<p>
-  <a href="#核心特性">核心特性</a> ·
-  <a href="#性能实测">性能实测</a> ·
-  <a href="#安装与升级">安装与升级</a> ·
-  <a href="#基础配置">基础配置</a> ·
-  <a href="#软件包管理">软件包管理</a> ·
-  <a href="#硬件加速架构">硬件加速架构</a> ·
-  <a href="#自行编译">自行编译</a> ·
-  <a href="RELEASE_NOTES.md">更新日志</a>
-</p>
-
-</div>
-
----
-
-**PonWRT-TYFZA1** 是面向中国电信天翼 **TYFZA1**（Realtek RTL9617C 四核 Cortex-A55）光猫的原生 OpenWrt 固件，基于 **Linux 6.18.55** 构建。同一份镜像同时支持全千兆版与 2.5G 口版。
-
-## 核心特性
-
-- **PON 与 IPTV**：支持 EPON（未测试）、10G-EPON、XG-PON 与 XGS-PON 线路认证，内置多组播通道与 IGMP 侦听管理。
-- **双频 Wi-Fi 6（HE160）**：5 GHz（RTL8852C）支持 160 MHz 频宽，2.4 GHz（RTL8192XB）支持 Wi-Fi 6，提供 AP、Client（STA）、Monitor 与 802.11s Mesh 模式。
-- **全链路硬件加速**：基于 RTL9617C 双 Taroko PE 核心与 NI/FE/QM 硬件转发引擎，实现有线与无线流量双向硬件卸载，并在 LuCI 实时展示加速状态与硬件流表计数。
-- **原生 OpenWrt 生态**：集成 LuCI 管理界面与 Argon 主题，内置 MACVLAN 与 SFTP 服务端，接入官方 APK 软件源并支持标准 `sysupgrade` 升级。
-- **原厂数据保留与扩容**：自动读取本机身份、光学校准与射频校准；首次从原厂系统迁移时自动备份原厂数据，并释放多余系统分区扩展可写空间。
-
-### 支持机型
-
-| 硬件版本 | 芯片平台 | 无线芯片 | 机身网口与系统接口 | U-Boot 启动配置 |
-| :--- | :--- | :--- | :--- | :--- |
-| **全千兆版** | RTL9617C（四核 A55） | RTL8852C (5 GHz) + RTL8192XB (2.4 GHz) | 4× 千兆口（`lan1`–`lan4`）+ 光口（`pon0`） | `conf-1` |
-| **2.5G 口版** | RTL9617C（四核 A55） | RTL8852C (5 GHz) + RTL8192XB (2.4 GHz) | 1× 2.5G 蓝口（`lan1`）+ 3× 千兆口（`lan2`–`lan4`）+ 光口（`pon0`） | `conf-0` |
-
-## 性能实测
-
-**v0.9.1-beta**　5 GHz HE160 单流下行实测，TYFZA1 向 Mac 发送，接收端统计 25 秒。UDP 固定 CPU1 为 1,965.80 Mbps，固定 CPU2 为 1,979.01 Mbps，TCP 固定 CPU1 为 1,757.39 Mbps。
-
-### v0.9.0-beta 历史实测
-
-> 测试条件：Mac 通过 5 GHz Wi-Fi 6（160 MHz）连接运行 `v0.9.0-beta` 的 TYFZA1；iperf3 为单流 20 秒测试，取正式固件记录的最高接收端均值。
-
-#### iperf3 单流吞吐
-
-| 协议 | 上行 · Mac → TYFZA1（Mbps） | 下行 · TYFZA1 → Mac（Mbps） |
-| :--- | ---: | ---: |
-| **TCP** | **1710.6** | **1766.2** |
-| **UDP** | **1920.5** | **1985.5** |
-
-#### LibreSpeed 测速
-
-下载 **1848 Mbps** · 上传 **1825 Mbps** · 延迟 **2.80 ms** · 抖动 **0.10 ms**
-
-<p align="center">
-  <a href="assets/librespeed-0.9.0-beta.png">
-    <img src="assets/librespeed-0.9.0-beta.png" width="380" alt="LibreSpeed 测速：下载 1848 Mbps，上传 1825 Mbps，延迟 2.80 ms，抖动 0.10 ms">
-  </a>
-</p>
-
-## 安装与升级
-
-### 1. 下载固件
-
-前往 **[GitHub Releases](https://github.com/LeoooChen/PonWRT-TYFZA1/releases)** 获取最新固件：
-
-| 文件 | 说明 |
-| :--- | :--- |
-| `sysupgrade.bin` | 原生 U-Boot 首次刷入，或 OpenWrt 后续升级 |
-| `tyfza1-telnet-install.tar.gz` | 从原厂系统通过 Telnet 安装至备用系统槽 |
-| `tyfza1-apk.tar.gz` | 与本版固件匹配的离线 APK 软件源，含内核模块 |
-| `SHA256SUMS` | 发布文件 SHA-256 校验值 |
-
-### 2. 通过原生 U-Boot 安装（推荐）
-
-#### 第一步：安装 U-Boot 1.7
-
-参照 [TYFZA1 U-Boot 安装指南](https://github.com/LeoooChen/U-Boot-TYFZA1#安装) 完成安装，重启前请务必将安装器生成的 boot 备份复制到电脑或 U 盘保存。已安装该 U-Boot 的设备可跳过此步。
-
-#### 第二步：进入恢复网页
-
-1. 使用网线将电脑连接到光猫的**普通千兆 LAN 口**（2.5G 版请连接 LAN2、LAN3 或 LAN4），并将电脑网卡设为自动获取 IP（手动配置请使用 `192.168.0.2/24`）。
-2. 断开光猫电源，**按住 Reset 键不放再接通电源**。
-3. 待面板 **PON 与 LOS 指示灯同时亮起**后松开 Reset 键。
-4. 浏览器访问 **[http://192.168.0.1](http://192.168.0.1/)**。
-
-#### 第三步：刷入固件
-
-1. 首次刷机前，先在 **「OpenWrt 启动配置」** 中选择对应机型并保存：**全千兆版选 `conf-1`**，**2.5G 版选 `conf-0`**。
-2. 进入 **「刷机 → 刷写系统」**，选择 `sysupgrade.bin` 并点击 **「上传并刷写」**。
-3. 刷写完成后点击 **「启动系统」**。
-4. 待电脑重新获取 IP 后，访问 **[http://192.168.1.1](http://192.168.1.1/)** 进入 OpenWrt 管理后台。
-
-> [!NOTE]
-> 首次从原厂系统启动时，固件会自动将原厂配置、校准与应用数据保存为双份压缩副本，随后移除原厂系统卷并将剩余闪存分配给 OpenWrt 可写空间。日后如需退回原厂系统或旧布局固件，请先恢复原厂分区卷布局。
-
-### 3. 日常升级
-
-在 LuCI **「系统 → 备份与更新」** 中上传 `sysupgrade.bin`，或通过 SSH 执行：
-
-```sh
-# 保留配置升级
-sysupgrade /tmp/sysupgrade.bin
-
-# 清空配置升级
-sysupgrade -n /tmp/sysupgrade.bin
+```text
+.
+├── .github/workflows/build-release.yml   # 云编译工作流（在原版基础上加 DIY 步骤）
+├── diy-part.sh                           # 核心注入脚本（TurboACC / UPnP / WiFi）
+├── configs/
+│   ├── feeds.conf                        # 需从上游复制过来（见下）
+│   └── tyfza1-diy.config                 # DIY 基线 .config
+└── files/
+    └── 99-tyfza1-diy-wireless-on         # 开机开启无线的 uci-defaults 脚本
 ```
 
-升级前可在 LuCI 下载配置备份。日常升级保留已有的网络、无线和 ONU 配置。
+## 二、搭建步骤
 
-## 基础配置
+### 1. 准备仓库
 
-首次登录 **[http://192.168.1.1](http://192.168.1.1/)** 后请先设置管理员密码。主要配置入口如下：
+本项目是**增量层**，不含上游源码。两种用法：
 
-| LuCI 入口 | 配置项 |
-| :--- | :--- |
-| **ONU → 线路与认证** | 选择 PON 制式并填写运营商认证参数（MAC、SN 等留空即自动沿用原厂值） |
-| **ONU → 上网配置** | 查看业务接口地址，设置 WAN 的 DHCP 或 PPPoE（上网 VLAN 与 IPv6 在「网络 → 接口」中配置） |
-| **ONU → IPTV 与组播** | 查看 OLT 下发的组播通道，配置网桥 IGMP Snooping 与组播查询器 |
-| **ONU → 硬件加速** | 查看转发引擎状态、硬件流表计数及流量卸载开关 |
-| **网络 → 接口 → 设备** | 在 `pon0` 上创建 802.1Q VLAN（如 `pon0.41`），或按需创建 MACVLAN 虚拟接口 |
-| **网络 → 无线** | 配置 2.4 GHz / 5 GHz 的 SSID、加密方式、信道与频宽 |
+**方式 A（推荐）：直接用修改版仓库**
+基于 `papatuoni/PonWRT-TYFZA1` 的 `diy` 分支，它已经是原版的 fork，并把 DIY 文件放好了。本项目的文件可直接替换该分支对应文件。
 
-**接口与无线说明**
+**方式 B：自己 Fork 原版**
+1. Fork <https://github.com/LeoooChen/PonWRT-TYFZA1>。
+2. 把本项目的 4 个文件覆盖/复制进 fork：
+   - `.github/workflows/build-release.yml`
+   - `diy-part.sh`（放仓库根，`chmod +x`）
+   - `configs/tyfza1-diy.config`
+   - `files/99-tyfza1-diy-wireless-on`
+3. 从上游复制 `configs/feeds.conf` 到你的 fork（本项目未内置，因为跟随上游锁定版本）：
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/LeoooChen/PonWRT-TYFZA1/main/configs/feeds.conf \
+     -o configs/feeds.conf
+   ```
+4. 在仓库 **Actions** 页启用工作流，跑 **Run workflow**，按需切换三个 DIY 开关。
 
-- **默认热点**：全新刷入或恢复出厂后，`TYFZA1-2.4G` 和 `TYFZA1-5G` 默认开启，使用 WPA2，初始密码均为 `88888888`。保留配置升级会沿用已有无线设置。
-- **网口与 MAC**：`lan1`–`lan4` 与机身 LAN1–LAN4 一一对应（2.5G 版蓝口为 `lan1`），PON 业务接口为 `pon0`。业务 MAC 默认读取自原厂 `ELAN_MAC_ADDR`，可在网络接口中自定义；**「ONU → 线路与认证」** 中的 ONU MAC 用于 EPON 注册与 OAM。
-- **无线工作模式**：支持 AP、Client（STA）、Monitor 和 802.11s Mesh（每个射频支持运行一个主接口）。可使用单频段 STA 连接上级 Wi-Fi、另一频段开启 AP 组成无线中继。STA 支持 CCMP 及 PE/NI/FE 硬件加速（详见 [STA 实现记录](docs/sta-hardware-offload.md)）；Mesh 由 mac80211 转发并采用 SAE 软件加密。
-- **DFS 信道**：选用 5 GHz DFS 信道时，无线会先执行雷达检测（CAC），完成后自动广播 SSID。
+### 2. 触发编译
 
-## 软件包管理
+- 手动：Actions → Build TYFZA1 firmware (DIY) → Run workflow，可勾选 `diy_turboacc` / `diy_upnp` / `diy_wifi_on`。
+- 标签：`git tag v0.9.1-diy1 && git push origin v0.9.1-diy1`（tag 须指向本次构建的 commit）。
 
-v0.9.1-beta 内置 `ip-full`、`dnsmasq-full` 和 `kmod-dummy`。可用 `ip link add dummy0 type dummy` 创建虚拟接口。
+编译产物在 Releases 和 Artifacts → `firmware-and-build-log`。
 
-固件已配置 OpenWrt 官方 snapshot 软件源及签名公钥，可通过 LuCI **「系统 → 软件包」** 或终端直接安装应用：
+## 三、三个功能是怎么集成进去的
 
-```sh
-apk update
-apk add htop nano iperf3
-```
+### TurboACC
 
-- **开箱预装**：内置 SFTP 服务端、MACVLAN 以及 VPN、SQM、透明代理、多 WAN 和流量统计插件所需的内核模块与运行库，完整清单见 [tyfza1-compat.config](port/configs/tyfza1-compat.config)。
-- **架构兼容**：Cortex-A55 可直接运行官方 `aarch64_cortex-a53` 用户态软件包，同时支持添加第三方 APK 源或安装本地 `.apk` 包（新增内核模块需匹配本固件内核 ABI）。详见 [APK 兼容说明](port/APK_COMPATIBILITY.md)。
-
-## 硬件加速架构
-
-PonWRT-TYFZA1 利用 RTL9617C 内置的两颗 MIPS32 / Taroko 包处理核心（PE），将 PCIe 无线收发直接桥接至 NI / FE / QM 硬件转发管线；5 GHz（RTL8852C）与 2.4 GHz（RTL8192XB）共享双 PE 数据通路，ARM Cortex-A55 仅负责连接管理、密钥协商、流表下发与例外报文处理。
-
-![Wi-Fi 硬件加速架构：PE0 负责上行，PE1 负责下行及发送完成回收，ARM 负责控制与例外报文](assets/wifi-offload-architecture.png)
-
-- **上行通路（PE0）**：捕获无线 RX 报文并补充 RXBD，完成重排序与 PN/SN 校验后送入 NI；FE 按硬件流表执行 NAT / VLAN / PPPoE 改写并转发至 PON 或 LAN。
-- **下行通路（PE1）**：PON / LAN 报文经 FE / NI / QM 进入无线 EPP 队列，由 PE1 选包、执行 A-MSDU 聚合，生成 WD / TXBD 并通过 PCIe 交由无线芯片发送。
-- **缓冲回收**：PE1 处理 RPQ 发送完成通知并回收 BID / EQ 缓冲；PE0 依据 NI 消费进度回收上行缓冲并补充 RXBD。
-- **职责分离**：无线芯片负责射频收发与加解密，FE 负责网络层硬件改写，双 PE 承担高速数据面转发。
-
-硬件流量卸载在首次启动后自动启用，可在 **「ONU → 硬件加速」** 查看或调整。核心实现参见 [PE 固件源码](port/pe/rtl9617c-radio-wd.c) 与 [无线驱动源码](port/overlay/target/linux/rtl9617c/files-6.18/drivers/net/wireless/realtek/rtl_ax_ap)。
-
-## 自行编译
-
-### 使用 GitHub Actions（推荐）
-
-工作流会自动获取编译依赖、运行时文件与 FIT 签名材料，无需配置本地环境：
-
-1. **Fork** 本仓库，并在仓库的 **Actions** 页面启用工作流。
-2. 打开 **Build TYFZA1 firmware → Run workflow**，选择目标分支并填写 `release_tag`（例如 `v0.9.1-beta`）。
-3. 如需自定义软件包，可将配置文件提交至仓库，并在 `config_file` 中填写相对路径；如需覆写已有 Release，勾选 `replace_release`。
-4. 构建完成后，在 **Releases** 或该次运行的 **Artifacts → firmware-and-build-log** 中下载成品固件。
-
-<details>
-<summary><strong>本地 Linux 环境编译</strong></summary>
-
-准备 Linux 构建环境，安装 **LLVM/Clang 18**、**Rust 1.96.1** 及 `aarch64-unknown-linux-musl` 编译目标，并参照 [build-release.yml](.github/workflows/build-release.yml) 准备运行时文件与 FIT 签名目录后，在仓库根目录执行：
+`diy-part.sh` 第 3 段：下载官方一键脚本并 `--no-sfe`（上游 0.9.x 已有原生 flowtable，叠 SFE 会抢同一条路径），然后写入：
 
 ```sh
-sh port/scripts/prepare.sh sources/openwrt
-TYFZA1_RUNTIME_INPUTS=/path/to/runtime-inputs \
-TYFZA1_SIGNING_KEYS=/path/to/signing \
-sh port/scripts/build.sh sources/openwrt "$(nproc)"
-sh scripts/package_release.sh sources/openwrt artifacts/release
+CONFIG_PACKAGE_luci-app-turboacc=y
+CONFIG_PACKAGE_luci-app-turboacc_INCLUDE_BBR_CCA=y
+CONFIG_PACKAGE_luci-app-turboacc_INCLUDE_OFFLOADING=y
+CONFIG_PACKAGE_luci-app-turboacc_INCLUDE_NFT_FULLCONE=y
+# SHORTCUT_FE 三项显式关闭
 ```
 
-如需自定义软件包：
+关键点：TurboACC 会**替换** `package/network/config/firewall4`，而上游 `sync-overlay.sh` 会往 firewall4/netifd 塞 4 条 host-patch，替换后上下文对不上会在编译 firewall4 时报 patch 失败。脚本用 Python 给 `sync-overlay.sh` 注入一个幂等 guard：
 
 ```sh
-sh port/scripts/sync-overlay.sh sources/openwrt
-sh scripts/prepare_luci_feeds.sh sources/openwrt
-make -C sources/openwrt menuconfig
+if [ ! -e "$TREE/.diy-turboacc-active" ]; then
+  ... 原来的 4 条 patch cp ...
+fi # DIY-TURBOACC-GUARD
 ```
 
-后续构建会自动保留 `.config`，也可通过环境变量 `TYFZA1_CONFIG` 指定配置文件。同步脚本会自动合并 `port/configs/tyfza1-compat.config` 中的预装依赖。
+标记文件 `.diy-turboacc-active` 存在即跳过，避免冲突。
 
-> 固件沿用原厂 UBI 卷编号（内核上限 6 MiB，rootfs 上限约 32.09 MiB），构建脚本会自动校验镜像体积；刷入和升级时自动按 rootfs 体积调整可写数据卷大小。
+### UPnP
 
-</details>
+第 2 段：`feeds install miniupnpd luci-app-upnp luci-i18n-upnp-zh-cn` + `force_pkg` 写进 `.config`。`prepare_luci_feeds.sh` 会按 `.config` 的 `=y` 自动 install，这里显式装一次更稳。miniupnpd 默认 `enabled=0`，刷机后在 LuCI「服务 → UPnP」勾选启用即可（未默认开启 UPnP 服务是为了安全）。
 
-## 参与贡献
+### 开机默认开启无线
 
-欢迎通过以下渠道参与项目共建：
+第 4 段：`install` Scripts 到 overlay 源目录：
 
-- **问题反馈**：在 [GitHub Issues](https://github.com/LeoooChen/PonWRT-TYFZA1/issues) 提交缺陷报告时，请附上固件版本、PON 制式、复现步骤及脱敏日志。
-- **代码贡献**：欢迎提交 [Pull Requests](https://github.com/LeoooChen/PonWRT-TYFZA1/pulls)。
-- **社区交流**：欢迎前往 [恩山无线论坛交流帖](https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8493081&page=1) 分享各地线路的实测反馈。
+```text
+port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on
+```
 
-## 致谢与许可
+必须写进 **overlay 源**，不能只改 `sources/openwrt` 里的副本——`sync-overlay.sh` 用 `rsync --delete` 会把副本改动冲掉。该脚本在首次开机时把所有 `wifi-device` 和 `default_radio*` 的 `disabled` 设为 0，再 `wifi up`。uci-defaults 执行完会自删，所以用户之后手动关无线不会被覆盖。
 
-- 感谢 [OpenWrt](https://github.com/openwrt/openwrt) 提供开源路由器系统基础。
-- 感谢 [PonWrt](https://github.com/pbs05/ponwrt) 与 [openwrt-pon-userspace](https://github.com/pbs05/openwrt-pon-userspace) 提供 PON 集成架构与开源 OMCI 协议引擎实现。
+## 四、上游版本更新后如何跟进
 
-本项目采用 [GNU GPL v2](COPYING) 协议开源；第三方组件及设备原厂微码遵循其各自许可协议。
+上游从 0.9.0-beta 更新到 0.9.1-beta 时，DIY 层仍能工作，因为三个功能都是**构建期注入**，不依赖上游源码内部实现。跟进步骤：
+
+1. **同步基础文件**：从上游 main 重新拉取 `configs/feeds.conf`、`port/scripts/sync-overlay.sh`、各 `scripts/test_*.py`（若上游新增了校验脚本，workflow 的 Verify 段相应补齐）。
+2. **更新基线 config**：`configs/tyfza1-diy.config` 的 target / 内核 / 设备包段对齐上游新的 `tyfza1-boot.config`。
+3. **核对三个适配点**（这是重新集成的关键）：
+   - **TurboACC guard 的定位字符串**：脚本靠 `mkdir -p "$TREE/package/network/config/firewall4/patches"` 和 `120-netifd-interface-topology.patch` 定位插入点。若上游 `sync-overlay.sh` 改了这两处，guard 会打印 `NOBLOCK`/`NOEND` 并跳过 → 编译 firewall4 可能报 patch 失败。届时按新文本更新 Python 段的两个匹配串。
+   - **ip-tiny/ip-full 冲突**：上游 compat 现已自带 `CONFIG_PACKAGE_ip-full=y`，本项目不含 OpenClash，不会触发该冲突；若你额外加 OpenClash 需自行处理。
+   - **uci-defaults 路径**：无线脚本依赖 `port/overlay/.../base-files/etc/uci-defaults/` 目录，若上游改目录结构需同步。
+4. **重新打 tag 触发编译**，按下方清单自检。
+
+> 最省事的做法：直接 fork `papatuoni/PonWRT-TYFZA1`，上游更新后在该 fork 上 `git fetch upstream && git rebase upstream/main diy`，冲突通常只在 workflow 文件；三个 DIY 文件基本不用改。
+
+## 五、编译后自检清单
+
+1. **无线**：LuCI → 网络 → 无线，2.4G / 5G 两个 SSID 状态为"启用"（首次开机自动开启）。
+2. **TurboACC**：LuCI → 服务 → TurboACC 网络加速，BBR / 软件 flow offload / FULLCONE 可用；SFE 未启用。
+3. **UPnP**：LuCI → 服务 → UPnP，miniupnpd 已安装（默认未启用，勾选开启）。
+4. **体积**：`rootfs.squashfs` ≤ 33648640 字节；超限先关 UPnP 或 TurboACC fullcone，或裁剪 tcpdump。
+5. **驱动**：无线驱动是 overlay 私有驱动，刷机后无法 `apk add` 补装，务必编译期编入（workflow 的 Verify DIY packages 已拦截）。
+
+## 六、注意事项
+
+- **TurboACC + UPnP 的 firewall4**：两者都改 firewall 相关配置。guard 跳过了上游 firewall4 host patch，若你用到依赖这些 patch 的 VLAN/拓扑功能，需要评估取舍。
+- **rootfs 硬上限**：这台机器 rootfs 上限约 32 MiB，塞满插件容易超。DIY 三件套加起来有一定体积，超了按开关逐个关。
+- **内存**：512M 颗粒 / 可见约 442 MiB / 无 swap。TurboACC 与 UPnP 常驻占用都很小，不构成压力。
+- **语言/许可**：遵循上游 GPL-2.0。
