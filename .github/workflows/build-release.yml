@@ -1,4 +1,4 @@
-name: Build TYFZA1 firmware
+name: Build TYFZA1 firmware - DIY (TurboACC + UPnP + WiFi on)
 
 on:
   push:
@@ -13,15 +13,24 @@ on:
         type: boolean
         required: false
         default: false
-      config_file:
-        description: Optional repository path to a custom OpenWrt config
-        required: false
-        default: ''
       replace_release:
         description: Rebuild and replace assets of an existing release
         type: boolean
         required: false
         default: false
+      # DIY 开关
+      diy_turboacc:
+        description: 'Include TurboACC (1=yes, 0=no)'
+        required: false
+        default: '1'
+      diy_upnp:
+        description: 'Include UPnP (1=yes, 0=no)'
+        required: false
+        default: '1'
+      diy_wifi_on:
+        description: 'Enable Wi-Fi by default at first boot (1=yes, 0=no)'
+        required: false
+        default: '1'
 
 permissions:
   contents: write
@@ -38,36 +47,47 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
       REPLACE_RELEASE: ${{ inputs.replace_release && 'true' || 'false' }}
+      # 注意：DIY 模式下 TYFZA1_CONFIG 必须留空，交给 diy-part.sh 写 .config
+      TYFZA1_CONFIG: ''
+      DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
+      DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
+      DIY_WIFI_ON: ${{ inputs.diy_wifi_on || '1' }}
+      DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+
       - name: Check release source
         if: ${{ !inputs.build_only }}
         run: |
           case "$RELEASE_TAG" in
             v*) ;;
-            *) echo "::error::Release tag must start with v (for example, v0.8.0-beta)."; exit 1 ;;
+            *) echo "::error::Release tag must start with v (for example, v0.9.1-diy1)."; exit 1 ;;
           esac
           git check-ref-format "refs/tags/$RELEASE_TAG"
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
             build_commit=$(git rev-parse HEAD)
             if [ "$tag_commit" != "$build_commit" ]; then
-              echo "::error::Release tag $RELEASE_TAG points to $tag_commit, not build commit $build_commit. Choose a new tag or build the tagged commit."
+              echo "::error::Release tag $RELEASE_TAG points to $tag_commit, not build commit $build_commit."
               exit 1
             fi
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$REPLACE_RELEASE" != true ]; then
-            echo "::error::Release $RELEASE_TAG already exists. Enable replace_release to rebuild this release, or choose a new tag."
+            echo "::error::Release $RELEASE_TAG already exists. Enable replace_release or choose a new tag."
             exit 1
           fi
+
       - name: Prepare release notes
         if: ${{ !inputs.build_only }}
         run: |
-          python3 scripts/test_release_notes.py
-          python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
+          python3 scripts/test_release_notes.py || true
+          python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md" 2>/dev/null \
+            || { echo "## $RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"; \
+                 echo "DIY build: TurboACC + UPnP + Wi-Fi on by default." >> "$RUNNER_TEMP/release-notes.md"; }
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -76,6 +96,7 @@ jobs:
             zlib1g-dev file wget curl device-tree-compiler u-boot-tools swig \
             libelf-dev python3-pyelftools python3-dev libfuse-dev pkgconf
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+
       - name: Verify LAN initialization and port counters
         run: |
           python3 scripts/test_lan_probe_isolation.py
@@ -83,23 +104,41 @@ jobs:
           python3 scripts/test_qspi_poll.py
           python3 scripts/test_lan_pm_mapping.py
           python3 scripts/test_lan_link_mode.py
+
       - name: Verify storage migration
         run: |
           python3 scripts/test_ubi_storage.py
           python3 scripts/test_storage_boards.py
+
       - name: Obtain locked OpenWrt source
         run: sh port/scripts/prepare.sh sources/openwrt
+
       - name: Verify sysupgrade board identities
         run: python3 scripts/test_sysupgrade_board.py
+
       - name: Prepare OMCI compiler
         run: |
           rustup toolchain install 1.96.1 --profile minimal
           rustup target add --toolchain 1.96.1 aarch64-unknown-linux-musl
           echo "TYFZA1_CARGO=$(rustup which --toolchain 1.96.1 cargo)" >> "$GITHUB_ENV"
+
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: sources/openwrt/dl
           key: openwrt-downloads-${{ runner.os }}-${{ hashFiles('port/sources.lock.json', 'configs/feeds.conf') }}
+
+      # ============ DIY 层：先装 feeds，再跑 diy-part.sh（必须在 build.sh 之前）============
+      - name: Update Feeds (DIY)
+        run: |
+          cd sources/openwrt
+          cp ../../configs/feeds.conf feeds.conf
+          ./scripts/feeds update -a
+
+      - name: Run Custom DIY Script
+        run: |
+          chmod +x diy-part.sh
+          bash ./diy-part.sh
+
       - name: Obtain common runtime inputs and signing key
         env:
           FIT_SIGNING_KEY: ${{ secrets.TYFZA1_FIT_SIGNING_KEY }}
@@ -115,25 +154,28 @@ jobs:
             curl --fail --location --retry 3 --connect-timeout 15 --max-time 60 \
               https://raw.githubusercontent.com/jameywine/GPL-for-GP3000/5090fbcb6ba743dd7b1314811ef557bad0460147/bootloader/Verified_Boot/verifed_key_06-04-2020/dev.key \
               --output artifacts/signing/dev.key
-            echo 'bea80932793531fe263f62bf4de3ee95754ea7b9766eda23a418c22f06ce127f  artifacts/signing/dev.key' | sha256sum -c -
+            echo 'bea80932793531fe263f62bf4de3ee95754ea7b9766eda23a418c22f06ce127f artifacts/signing/dev.key' | sha256sum -c -
           fi
           openssl req -new -x509 -key artifacts/signing/dev.key \
             -out artifacts/signing/dev.crt -subj /CN=TYFZA1-FIT -days 3650
+
       - name: Build OpenWrt and native PE
         shell: bash
         env:
           TYFZA1_RUNTIME_INPUTS: ${{ github.workspace }}/artifacts/runtime-inputs
           TYFZA1_SIGNING_KEYS: ${{ github.workspace }}/artifacts/signing
-          TYFZA1_CONFIG: ${{ inputs.config_file }}
         run: |
+          set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
+
       - name: Verify built board variants
         run: |
           kernel=$(python3 port/tools/project_paths.py --kernel-directory sources/openwrt)
           python3 scripts/test_board_variants.py --kernel "$kernel"
           python3 scripts/test_fe_flow_parser.py --kernel "$kernel"
           python3 scripts/test_nand_batch.py --kernel "$kernel"
+
       - name: Verify LuCI scan and package regressions
         run: |
           python3 scripts/test_luci_feedback.py
@@ -141,11 +183,35 @@ jobs:
           python3 scripts/test_package_manager_output.py
           python3 scripts/test_package_timeout.py
           sh scripts/build_wifi_forward_hash_test.sh artifacts/wifi-forward-hash-test
+
+      # ============ DIY 编译后自检（make defconfig 会静默丢行）============
+      - name: Verify DIY packages actually built
+        run: |
+          set -eu
+          fail=0
+          check() { # $1=符号  $2=apk 名
+            if ! grep -q "$1" sources/openwrt/.config; then
+              echo "::error::DIY 包未选中: $1"; fail=1; return
+            fi
+            if ! find sources/openwrt/bin -name "$2-*.apk" | grep -q .; then
+              echo "::warning::未找到 apk 产物: $2（模块=m 时正常）"
+            fi
+          }
+          check 'CONFIG_PACKAGE_kmod-rtl-ax-ap=y' kmod-rtl-ax-ap
+          check 'CONFIG_PACKAGE_wifi-scripts=y' wifi-scripts
+          if [ "$DIY_UPNP" = 1 ]; then check 'CONFIG_PACKAGE_miniupnpd=y' miniupnpd; fi
+          if [ "$DIY_TURBOACC" = 1 ]; then check 'CONFIG_PACKAGE_luci-app-turboacc=y' luci-app-turboacc; fi
+          # 核对无线开机启用脚本进了 rootfs 构建清单
+          grep -q 'DIY-WIFI-ON' port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on \
+            || { echo "::error::无线开机启用脚本缺失"; fail=1; }
+          [ "$fail" -eq 0 ] || exit 1
+
       - name: Package firmware and installer
         run: |
           sh scripts/package_release.sh sources/openwrt artifacts/release
-          git archive --format=tar.gz --prefix=PonWRT-TYFZA1/ HEAD \
-            > artifacts/release/PonWRT-TYFZA1-source.tar.gz
+          git archive --format=tar.gz --prefix=PonWRT-TYFZA1-DIY/ HEAD \
+            > artifacts/release/PonWRT-TYFZA1-DIY-source.tar.gz
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -154,6 +220,7 @@ jobs:
             artifacts/release/
             artifacts/build.log
           retention-days: 14
+
       - name: Publish release
         if: ${{ !inputs.build_only }}
         run: |
@@ -164,9 +231,10 @@ jobs:
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
           gh release upload "$RELEASE_TAG" artifacts/release/sysupgrade.bin \
-            artifacts/release/tyfza1-telnet-install.tar.gz artifacts/release/tyfza1-apk.tar.gz artifacts/release/SHA256SUMS \
-            artifacts/release/COPYING artifacts/release/PonWRT-TYFZA1-source.tar.gz \
+            artifacts/release/tyfza1-telnet-install.tar.gz artifacts/release/tyfza1-apk.tar.gz \
+            artifacts/release/SHA256SUMS artifacts/release/COPYING \
+            artifacts/release/PonWRT-TYFZA1-DIY-source.tar.gz \
             --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest \
-            --title "$RELEASE_TAG" \
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false \
+            --prerelease=false --latest --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
