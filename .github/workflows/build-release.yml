@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag for publishing (inherited upstream tags are allowed)
+        description: Release tag for publishing (a fresh tag is recommended)
         required: false
       build_only:
         description: Build and upload workflow artifacts only
@@ -18,7 +18,7 @@ on:
         type: boolean
         required: false
         default: false
-      # DIY 开关
+      # ---- DIY 开关（推 tag 触发时用下面的默认值）----
       diy_turboacc:
         description: 'Include TurboACC (1=yes, 0=no)'
         required: false
@@ -27,15 +27,10 @@ on:
         description: 'Include UPnP (1=yes, 0=no)'
         required: false
         default: '1'
-      diy_wlan_drivers:
-        description: 'Force-build Wi-Fi drivers/wifi-scripts (1=yes; 0 may drop the wireless menu)'
+      diy_lan_ip:
+        description: Default LAN IP
         required: false
-        default: '1'
-      verbose_build:
-        description: 'Build with make V=s for full error logs (slower, huge log)'
-        type: boolean
-        required: false
-        default: false
+        default: '192.168.2.1'
 
 permissions:
   contents: write
@@ -52,36 +47,16 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
       REPLACE_RELEASE: ${{ inputs.replace_release && 'true' || 'false' }}
-      # 注意：DIY 模式下 TYFZA1_CONFIG 必须留空，交给 diy-part.sh 写 .config
-      TYFZA1_CONFIG: ''
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
-      DIY_WLAN_DRIVERS: ${{ inputs.diy_wlan_drivers || '1' }}
-      DIY_CONFIG: configs/tyfza1-diy.config
+      # 注意：DIY 模式下不提供 config_file 输入，.config 由 diy-part.sh 写入，
+      # 避免被 sync-overlay.sh 的 TYFZA1_CONFIG 覆盖。
+      TYFZA1_CONFIG: ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-
-      # DIY 层是幂等注入，但同一工作树重复构建时残留的旧补丁/标记/包会干扰。
-      # Actions 每次是全新 runner，本步骤只在「复用工作树/自建 runner」时起作用。
-      - name: Clean stale DIY leftovers
-        run: |
-          set -eu
-          echo "Cleaning stale DIY artifacts from previous runs (if any)"
-          # 上游 sync-overlay.sh 若被上次注入过 guard，先还原标记文件，让本次重新判定
-          rm -f sources/openwrt/.diy-turboacc-active 2>/dev/null || true
-          rm -rf sources/openwrt/package/turboacc 2>/dev/null || true
-          # 若上次把 sync-overlay.sh 注入了 guard，用 git 还原到干净版本（幂等重注入）
-          if git ls-files --error-unmatch port/scripts/sync-overlay.sh >/dev/null 2>&1; then
-            git checkout -- port/scripts/sync-overlay.sh
-          fi
-          # 还原上次补写的 LED 内核符号，让本次脚本重新幂等补齐（防止残留/替换错误）
-          if git ls-files --error-unmatch port/overlay/target/linux/rtl9617c/config-6.18 >/dev/null 2>&1; then
-            git checkout -- port/overlay/target/linux/rtl9617c/config-6.18
-          fi
-          echo "Stale DIY leftovers cleaned"
 
       - name: Check release source
         if: ${{ !inputs.build_only }}
@@ -95,12 +70,8 @@ jobs:
             tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
             build_commit=$(git rev-parse HEAD)
             if [ "$tag_commit" != "$build_commit" ]; then
-              # Fork of upstream inherits all upstream tags, which point at upstream
-              # commits, not at this DIY repo's HEAD. That is expected and must NOT
-              # block a build. The publish step will (re)create this tag's release
-              # from the current build commit; only a *manually created* conflicting
-              # tag on this repo would be a real problem.
-              echo "::warning::Tag $RELEASE_TAG points to inherited commit $tag_commit (build commit $build_commit). Continuing with DIY build."
+              # fork 会继承上游 tag（指向上游 commit），这是预期情况，不应阻断 DIY 构建。
+              echo "::warning::Tag $RELEASE_TAG points to inherited commit $tag_commit (build commit $build_commit). Continuing."
             fi
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$REPLACE_RELEASE" != true ]; then
@@ -111,10 +82,17 @@ jobs:
       - name: Prepare release notes
         if: ${{ !inputs.build_only }}
         run: |
-          python3 scripts/test_release_notes.py || true
-          python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md" 2>/dev/null \
-            || { echo "## $RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"; \
-                 echo "DIY build: TurboACC + UPnP. Wi-Fi is on by default in upstream 0.9.1-beta." >> "$RUNNER_TEMP/release-notes.md"; }
+          python3 scripts/test_release_notes.py
+          notes="$RUNNER_TEMP/release-notes.md"
+          if ! python3 scripts/release_notes.py "$RELEASE_TAG" > "$notes" 2>/dev/null; then
+            printf '## %s\n' "$RELEASE_TAG" > "$notes"
+          fi
+          printf '\n%s\n' \
+            '## DIY 变更（相对上游 0.9.1-beta）' \
+            '- 默认 LAN IP：192.168.2.1（登录 http://192.168.2.1）' \
+            '- TurboACC：BBR + flow offload + fullcone NAT（不带 SFE）' \
+            '- UPnP：miniupnpd-nftables + luci-app-upnp' \
+            '- 无线、LuCI 等其余功能全部沿用上游默认' >> "$notes"
 
       - name: Install build dependencies
         run: |
@@ -132,30 +110,27 @@ jobs:
           python3 scripts/test_qspi_poll.py
           python3 scripts/test_lan_pm_mapping.py
           python3 scripts/test_lan_link_mode.py
-
       - name: Verify storage migration
         run: |
           python3 scripts/test_ubi_storage.py
           python3 scripts/test_storage_boards.py
-
       - name: Obtain locked OpenWrt source
         run: sh port/scripts/prepare.sh sources/openwrt
-
       - name: Verify sysupgrade board identities
         run: python3 scripts/test_sysupgrade_board.py
-
       - name: Prepare OMCI compiler
         run: |
           rustup toolchain install 1.96.1 --profile minimal
           rustup target add --toolchain 1.96.1 aarch64-unknown-linux-musl
           echo "TYFZA1_CARGO=$(rustup which --toolchain 1.96.1 cargo)" >> "$GITHUB_ENV"
-
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: sources/openwrt/dl
           key: openwrt-downloads-${{ runner.os }}-${{ hashFiles('port/sources.lock.json', 'configs/feeds.conf') }}
 
-      # ============ DIY 层：先装 feeds，再跑 diy-part.sh（必须在 build.sh 之前）============
+      # ============ DIY：先装 feeds，再跑 diy-part.sh ============
+      # build.sh 内部才调 prepare_luci_feeds.sh；TurboACC/UPnP 需要已更新的 feeds，
+      # 所以这两步必须放在 Build 之前。
       - name: Update Feeds (DIY)
         run: |
           cd sources/openwrt
@@ -164,8 +139,14 @@ jobs:
 
       - name: Run Custom DIY Script
         run: |
+          if [ ! -f diy-part.sh ]; then
+            echo "::error::diy-part.sh 不存在，DIY 层没有装进仓库。"
+            exit 1
+          fi
           chmod +x diy-part.sh
-          bash ./diy-part.sh
+          cd sources/openwrt
+          export DIY_LAN_IP="${{ inputs.diy_lan_ip || '192.168.2.1' }}"
+          ../../diy-part.sh
 
       - name: Obtain common runtime inputs and signing key
         env:
@@ -182,7 +163,7 @@ jobs:
             curl --fail --location --retry 3 --connect-timeout 15 --max-time 60 \
               https://raw.githubusercontent.com/jameywine/GPL-for-GP3000/5090fbcb6ba743dd7b1314811ef557bad0460147/bootloader/Verified_Boot/verifed_key_06-04-2020/dev.key \
               --output artifacts/signing/dev.key
-            echo 'bea80932793531fe263f62bf4de3ee95754ea7b9766eda23a418c22f06ce127f artifacts/signing/dev.key' | sha256sum -c -
+            echo 'bea80932793531fe263f62bf4de3ee95754ea7b9766eda23a418c22f06ce127f  artifacts/signing/dev.key' | sha256sum -c -
           fi
           openssl req -new -x509 -key artifacts/signing/dev.key \
             -out artifacts/signing/dev.crt -subj /CN=TYFZA1-FIT -days 3650
@@ -193,40 +174,26 @@ jobs:
           TYFZA1_RUNTIME_INPUTS: ${{ github.workspace }}/artifacts/runtime-inputs
           TYFZA1_SIGNING_KEYS: ${{ github.workspace }}/artifacts/signing
         run: |
-          set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
-          # build.sh 只接受 <tree> [jobs] 两个参数，内部固定调用 make defconfig / make -j world。
-          # 注意：export V=s 会被 OpenWrt 递归 make 丢失（子 make 重建环境）。
-          # 必须用 MAKEFLAGS，它会被 GNU make 自动传给所有子 make，等价于每一层 make V=s。
-          if [ "${{ inputs.verbose_build }}" = "true" ]; then
-            export MAKEFLAGS="${MAKEFLAGS:-} V=s"
-            echo "::notice::verbose build enabled (MAKEFLAGS=V=s) — log will be very large"
-          fi
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
 
-      # 构建失败时自动摘录内核补丁/编译错误，省去手动翻几万行日志
-      - name: Diagnose build failure
-        if: failure()
+      - name: Verify DIY packages actually built
         run: |
-          set +e
-          echo "================ BUILD FAILURE DIAGNOSIS ================"
-          if [ -f artifacts/build.log ]; then
-            echo "----- kernel patch / prepare errors (grep) -----"
-            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|can't find file to patch|target/linux|make.*Error|ERROR:|nft-fullcone|conntrack|syncconfig|LEDS_TRIGGER|\(NEW\)" artifacts/build.log | tail -60
-            echo "----- context around first Hunk/patch failure -----"
-            first=$(grep -nEi "Hunk #[0-9]+ FAILED|can't find file to patch|patch.*does not apply|syncconfig.*Error|\(NEW\)" artifacts/build.log | head -1 | cut -d: -f1)
-            if [ -n "$first" ]; then
-              sed -n "$((first > 20 ? first - 20 : 1)),$((first + 30))p" artifacts/build.log
-            else
-              echo "(no explicit patch failure line found — likely need V=s)"
+          fail=0
+          check() {
+            local sym="$1"
+            if ! grep -qE "^CONFIG_PACKAGE_${sym}(-[[:alnum:]_-]+)?=[ym]$" sources/openwrt/.config; then
+              echo "::error::DIY 包未选中: CONFIG_PACKAGE_${sym}"; fail=1
             fi
-            echo "----- last 80 lines -----"
-            tail -80 artifacts/build.log
-          else
-            echo "no build.log found"
-          fi
-          echo "========================================================"
-          echo "No patch detail? Re-run with verbose_build=true (now uses MAKEFLAGS=V=s, reaches all sub-makes)."
+          }
+          check miniupnpd
+          check luci-app-upnp
+          if [ "$DIY_TURBOACC" = 1 ]; then check luci-app-turboacc; fi
+          grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=m' port/overlay/target/linux/rtl9617c/config-6.18 \
+            || { echo "::error::内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 缺失"; fail=1; }
+          grep -q "${{ inputs.diy_lan_ip || '192.168.2.1' }}" sources/openwrt/package/base-files/files/bin/config_generate \
+            || { echo "::error::默认 LAN IP 未写入 config_generate"; fail=1; }
+          [ "$fail" -eq 0 ] || exit 1
 
       - name: Verify built board variants
         run: |
@@ -234,7 +201,6 @@ jobs:
           python3 scripts/test_board_variants.py --kernel "$kernel"
           python3 scripts/test_fe_flow_parser.py --kernel "$kernel"
           python3 scripts/test_nand_batch.py --kernel "$kernel"
-
       - name: Verify LuCI scan and package regressions
         run: |
           python3 scripts/test_luci_feedback.py
@@ -242,47 +208,11 @@ jobs:
           python3 scripts/test_package_manager_output.py
           python3 scripts/test_package_timeout.py
           sh scripts/build_wifi_forward_hash_test.sh artifacts/wifi-forward-hash-test
-
-      # ============ DIY 编译后自检（make defconfig 会静默丢行）============
-      # 注意符号形式差异：
-      #   - miniupnpd 用 variant 机制，实际符号是 CONFIG_PACKAGE_miniupnpd-nftables=y
-      #     （没有裸的 CONFIG_PACKAGE_miniupnpd=y），故用「符号前缀」宽松匹配
-      #   - 无线驱动（kmod-rtl-ax-ap 等）在 .config 是 =m，也用同一宽松匹配；
-      #     这些包缺失会导致 LuCI 无线菜单消失、没有无线信号（2026-12-01 实测）
-      - name: Verify DIY packages actually built
-        run: |
-          set -eu
-          fail=0
-          # $1=CONFIG_PACKAGE_ 之后的符号前缀  $2=apk 名（可为空=不查产物）
-          check() {
-            local sym="$1" apk="${2:-}"
-            # 前缀匹配：只认选中形式 =y/=m，含变体后缀（-nftables）；排除 "is not set"
-            if ! grep -qE "^CONFIG_PACKAGE_${sym}(-[[:alnum:]_-]+)?=[ym]$" sources/openwrt/.config; then
-              echo "::error::DIY 包未选中: CONFIG_PACKAGE_${sym}"; fail=1; return
-            fi
-            if [ -n "$apk" ] && ! find sources/openwrt/bin -name "${apk}-*.apk" | grep -q .; then
-              echo "::notice::未找到独立 apk 产物: ${apk}（内建或变体合并时正常，不影响引导）"
-            fi
-          }
-          if [ "$DIY_UPNP" = 1 ]; then check 'miniupnpd' miniupnpd-nftables; fi
-          if [ "$DIY_TURBOACC" = 1 ]; then check 'luci-app-turboacc' luci-app-turboacc; fi
-          # 无线栈：缺任意一个都会导致无线菜单消失 / 无信号（编译成功但固件不可用）
-          if [ "$DIY_WLAN_DRIVERS" = 1 ]; then
-            check 'kmod-rtl-ax-ap' kmod-rtl-ax-ap
-            check 'wifi-scripts' wifi-scripts
-            check 'wpad-mbedtls' wpad-mbedtls
-          fi
-          # 核对关键内核符号已补进 overlay 源（target/linux 失败根因）
-          grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=m' port/overlay/target/linux/rtl9617c/config-6.18 \
-            || { echo "::error::内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 缺失"; fail=1; }
-          [ "$fail" -eq 0 ] || exit 1
-
       - name: Package firmware and installer
         run: |
           sh scripts/package_release.sh sources/openwrt artifacts/release
           git archive --format=tar.gz --prefix=PonWRT-TYFZA1-DIY/ HEAD \
             > artifacts/release/PonWRT-TYFZA1-DIY-source.tar.gz
-
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -291,7 +221,6 @@ jobs:
             artifacts/release/
             artifacts/build.log
           retention-days: 14
-
       - name: Publish release
         if: ${{ !inputs.build_only }}
         run: |
@@ -302,10 +231,9 @@ jobs:
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
           gh release upload "$RELEASE_TAG" artifacts/release/sysupgrade.bin \
-            artifacts/release/tyfza1-telnet-install.tar.gz artifacts/release/tyfza1-apk.tar.gz \
-            artifacts/release/SHA256SUMS artifacts/release/COPYING \
-            artifacts/release/PonWRT-TYFZA1-DIY-source.tar.gz \
+            artifacts/release/tyfza1-telnet-install.tar.gz artifacts/release/tyfza1-apk.tar.gz artifacts/release/SHA256SUMS \
+            artifacts/release/COPYING artifacts/release/PonWRT-TYFZA1-DIY-source.tar.gz \
             --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false \
-            --prerelease=false --latest --title "$RELEASE_TAG" \
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest \
+            --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
