@@ -1,4 +1,4 @@
-name: Build TYFZA1 firmware - DIY (TurboACC + UPnP + WiFi on)
+name: Build TYFZA1 firmware - DIY (TurboACC + UPnP)
 
 on:
   push:
@@ -27,10 +27,6 @@ on:
         description: 'Include UPnP (1=yes, 0=no)'
         required: false
         default: '1'
-      diy_wifi_on:
-        description: 'Enable Wi-Fi by default at first boot (1=yes, 0=no)'
-        required: false
-        default: '1'
       verbose_build:
         description: 'Build with make V=s for full error logs (slower, huge log)'
         type: boolean
@@ -56,7 +52,6 @@ jobs:
       TYFZA1_CONFIG: ''
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
-      DIY_WIFI_ON: ${{ inputs.diy_wifi_on || '1' }}
       DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -73,7 +68,6 @@ jobs:
           # 上游 sync-overlay.sh 若被上次注入过 guard，先还原标记文件，让本次重新判定
           rm -f sources/openwrt/.diy-turboacc-active 2>/dev/null || true
           rm -rf sources/openwrt/package/turboacc 2>/dev/null || true
-          rm -f port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on 2>/dev/null || true
           # 若上次把 sync-overlay.sh 注入了 guard，用 git 还原到干净版本（幂等重注入）
           if git ls-files --error-unmatch port/scripts/sync-overlay.sh >/dev/null 2>&1; then
             git checkout -- port/scripts/sync-overlay.sh
@@ -111,7 +105,7 @@ jobs:
           python3 scripts/test_release_notes.py || true
           python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md" 2>/dev/null \
             || { echo "## $RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"; \
-                 echo "DIY build: TurboACC + UPnP + Wi-Fi on by default." >> "$RUNNER_TEMP/release-notes.md"; }
+                 echo "DIY build: TurboACC + UPnP. Wi-Fi is on by default in upstream 0.9.1-beta." >> "$RUNNER_TEMP/release-notes.md"; }
 
       - name: Install build dependencies
         run: |
@@ -241,25 +235,28 @@ jobs:
           sh scripts/build_wifi_forward_hash_test.sh artifacts/wifi-forward-hash-test
 
       # ============ DIY 编译后自检（make defconfig 会静默丢行）============
+      # 注意符号形式差异：
+      #   - miniupnpd 用 variant 机制，实际符号是 CONFIG_PACKAGE_miniupnpd-nftables=y
+      #     （没有裸的 CONFIG_PACKAGE_miniupnpd=y），故用「符号前缀」宽松匹配
+      #   - 无线驱动（kmod-rtl-ax-ap 等）已由上游 0.9.1-beta 默认开启 WiFi 时编入，
+      #     不再属于 DIY 注入，故不在本自检范围内
       - name: Verify DIY packages actually built
         run: |
           set -eu
           fail=0
-          check() { # $1=符号  $2=apk 名
-            if ! grep -q "$1" sources/openwrt/.config; then
-              echo "::error::DIY 包未选中: $1"; fail=1; return
+          # $1=CONFIG_PACKAGE_ 之后的符号前缀  $2=apk 名（可为空=不查产物）
+          check() {
+            local sym="$1" apk="${2:-}"
+            # 前缀匹配：只认选中形式 =y/=m，含变体后缀（-nftables）；排除 "is not set"
+            if ! grep -qE "^CONFIG_PACKAGE_${sym}(-[[:alnum:]_-]+)?=[ym]$" sources/openwrt/.config; then
+              echo "::error::DIY 包未选中: CONFIG_PACKAGE_${sym}"; fail=1; return
             fi
-            if ! find sources/openwrt/bin -name "$2-*.apk" | grep -q .; then
-              echo "::warning::未找到 apk 产物: $2（模块=m 时正常）"
+            if [ -n "$apk" ] && ! find sources/openwrt/bin -name "${apk}-*.apk" | grep -q .; then
+              echo "::notice::未找到独立 apk 产物: ${apk}（内建或变体合并时正常，不影响引导）"
             fi
           }
-          check 'CONFIG_PACKAGE_kmod-rtl-ax-ap=y' kmod-rtl-ax-ap
-          check 'CONFIG_PACKAGE_wifi-scripts=y' wifi-scripts
-          if [ "$DIY_UPNP" = 1 ]; then check 'CONFIG_PACKAGE_miniupnpd=y' miniupnpd; fi
-          if [ "$DIY_TURBOACC" = 1 ]; then check 'CONFIG_PACKAGE_luci-app-turboacc=y' luci-app-turboacc; fi
-          # 核对无线开机启用脚本进了 rootfs 构建清单
-          grep -q 'DIY-WIFI-ON' port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on \
-            || { echo "::error::无线开机启用脚本缺失"; fail=1; }
+          if [ "$DIY_UPNP" = 1 ]; then check 'miniupnpd' miniupnpd-nftables; fi
+          if [ "$DIY_TURBOACC" = 1 ]; then check 'luci-app-turboacc' luci-app-turboacc; fi
           # 核对关键内核符号已补进 overlay 源（target/linux 失败根因）
           grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=m' port/overlay/target/linux/rtl9617c/config-6.18 \
             || { echo "::error::内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 缺失"; fail=1; }
