@@ -31,8 +31,8 @@ on:
         description: 'Enable Wi-Fi by default at first boot (1=yes, 0=no)'
         required: false
         default: '1'
-      diy_kernel_patch:
-        description: 'TurboACC: inject old 952 kernel patch (1=yes, 0=no; keep 0, old patch breaks 6.18 kernel)'
+      force_kernel_patch:
+        description: 'DEBUG ONLY: keep old 952 kernel patch (1=yes, 0=no). Known to break 6.18 kernel — keep 0'
         required: false
         default: '0'
       verbose_build:
@@ -61,7 +61,7 @@ jobs:
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
       DIY_WIFI_ON: ${{ inputs.diy_wifi_on || '1' }}
-      DIY_KERNEL_PATCH: ${{ inputs.diy_kernel_patch || '0' }}
+      DIY_FORCE_KERNEL_PATCH: ${{ inputs.force_kernel_patch || '0' }}
       DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -193,11 +193,12 @@ jobs:
         run: |
           set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
-          # build.sh 只接受 <tree> [jobs] 两个参数，内部固定调用 make -j"$JOBS" world；
-          # V=s 通过环境变量传给 GNU make，等价于 make V=s（详细日志）。
+          # build.sh 只接受 <tree> [jobs] 两个参数，内部固定调用 make defconfig / make -j world。
+          # 注意：export V=s 会被 OpenWrt 递归 make 丢失（子 make 重建环境）。
+          # 必须用 MAKEFLAGS，它会被 GNU make 自动传给所有子 make，等价于每一层 make V=s。
           if [ "${{ inputs.verbose_build }}" = "true" ]; then
-            export V=s
-            echo "::notice::verbose build enabled (make V=s) — log will be very large"
+            export MAKEFLAGS="${MAKEFLAGS:-} V=s"
+            echo "::notice::verbose build enabled (MAKEFLAGS=V=s) — log will be very large"
           fi
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
 
@@ -208,15 +209,22 @@ jobs:
           set +e
           echo "================ BUILD FAILURE DIAGNOSIS ================"
           if [ -f artifacts/build.log ]; then
-            echo "----- patch apply errors -----"
-            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|ERROR: target/linux|make.*Error" artifacts/build.log | tail -40
-            echo "----- last 60 lines -----"
-            tail -60 artifacts/build.log
+            echo "----- kernel patch / prepare errors (grep) -----"
+            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|can't find file to patch|target/linux|make.*Error|ERROR:|nft-fullcone|conntrack" artifacts/build.log | tail -60
+            echo "----- context around first Hunk/patch failure -----"
+            first=$(grep -nEi "Hunk #[0-9]+ FAILED|can't find file to patch|patch.*does not apply" artifacts/build.log | head -1 | cut -d: -f1)
+            if [ -n "$first" ]; then
+              sed -n "$((first > 20 ? first - 20 : 1)),$((first + 30))p" artifacts/build.log
+            else
+              echo "(no explicit patch failure line found — likely need V=s)"
+            fi
+            echo "----- last 80 lines -----"
+            tail -80 artifacts/build.log
           else
             echo "no build.log found"
           fi
           echo "========================================================"
-          echo "If no patch detail above, re-run with verbose_build=true (make V=s)."
+          echo "No patch detail? Re-run with verbose_build=true (now uses MAKEFLAGS=V=s, reaches all sub-makes)."
 
       - name: Verify built board variants
         run: |
