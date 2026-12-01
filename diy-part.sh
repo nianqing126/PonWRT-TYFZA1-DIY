@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # ============================================================================
-# PonWRT-TYFZA1 DIY 集成脚本（适配上游 main / 0.9.x，基于 1.0.0 重写）
+# PonWRT-TYFZA1 DIY 集成脚本（适配上游 main / 0.9.1-beta）
 #
 # 本脚本做的事（全部为构建期注入，不改上游源码逻辑）：
 #   1. 写 .config：锁定 target/设备，force 需要的包
 #   1b.补齐内核符号：把 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 写进 overlay config-6.18
-#      （上游 0.9.x 漏写，非交互 syncconfig 撞 (NEW) → target/linux 编译失败）
+#      （上游漏写，非交互 syncconfig 撞 (NEW) → target/linux 编译失败）
 #   2. UPnP：miniupnpd + luci-app-upnp（官方 feeds）
 #   3. TurboACC：chenmozhijin/turboacc 官方 add_turboacc.sh，--no-sfe
 #      （BBR + flow offload + fullcone），并给 sync-overlay.sh 注入幂等 guard
-#   4. 开机默认开启无线：往 overlay 注入 uci-defaults 脚本，把 2.4G/5G radio
-#      的 disabled 显式设为 0（同时保证无线包编入）
+#
+# 注意：上游 0.9.1-beta 起双频 WiFi 已默认开启（PonWRT-2.4G / PonWRT-5G，
+#       WPA2 密码 88888888），故本脚本不再注入任何「开机开启 / 改加密」的
+#       uci-defaults，无线行为完全沿用上游默认。
 #
 # 运行位置：仓库根目录（workflow 里在 sources/openwrt 备好之后调用）
 # 调用时机：feeds update 之后、port/scripts/build.sh 之前
@@ -20,7 +22,6 @@
 # 开关（workflow env 或本地 export）：
 #   DIY_TURBOACC=1   装载 TurboACC（默认 1）
 #   DIY_UPNP=1       装载 UPnP（默认 1）
-#   DIY_WIFI_ON=1    开机默认开启无线（默认 1）
 #   DIY_LAN_IP       默认 LAN IP（默认 192.168.1.1，留空不改）
 #   DIY_CONFIG       可选：仓库内的自定义 .config 相对路径
 # ============================================================================
@@ -31,7 +32,6 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 DIY_TURBOACC="${DIY_TURBOACC:-1}"
 DIY_UPNP="${DIY_UPNP:-1}"
-DIY_WIFI_ON="${DIY_WIFI_ON:-1}"
 DIY_LAN_IP="${DIY_LAN_IP:-192.168.1.1}"
 DIY_CONFIG="${DIY_CONFIG:-}"
 
@@ -47,7 +47,7 @@ die()  { printf '\033[1;31m[DIY-ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 info "源码树: $TREE"
 info "仓库根: $REPO_ROOT"
-info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wifi_on=$DIY_WIFI_ON"
+info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP（WiFi 沿用上游 0.9.1-beta 默认开启，DIY 不干预）"
 
 # ---------------------------------------------------------------- 1. 准备 .config
 # sync-overlay.sh：TYFZA1_CONFIG 非空→覆盖；为空且 .config 非空→保留。
@@ -202,40 +202,17 @@ else
   info "TurboACC 已关闭"
 fi
 
-# ---------------------------------------------------------------- 4. 开机默认开启无线
-# 上游 image/Makefile 的 DEVICE_PACKAGES 已含无线包，这里保证 .config 也显式选中。
-# 关键：OpenWrt 首次启动时 /etc/config/wireless 由 mac80211.uc 生成，
-# wifi-device 的 disabled 默认是 1（关闭）。用 uci-defaults 脚本在首次开机
-# 把 2.4G/5G 的 disabled 显式设为 0，实现"开机默认开启无线"。
-# 该脚本必须写进 overlay 源（不是源码树副本），否则会被 sync-overlay 的
-# rsync --delete 冲掉。
-WLAN_PKGS="kmod-rtl-ax-ap wpad-mbedtls wifi-scripts wireless-regdb iw iwinfo"
-if [ "$DIY_WIFI_ON" = 1 ]; then
-  force_pkg $WLAN_PKGS
-  UAV_DIR="$REPO_ROOT/port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults"
-  mkdir -p "$UAV_DIR"
-  install -m 0755 "$REPO_ROOT/files/99-tyfza1-diy-wireless-on" \
-                 "$UAV_DIR/99-tyfza1-diy-wireless-on"
-  grep -q 'DIY-WIFI-ON' "$UAV_DIR/99-tyfza1-diy-wireless-on" \
-    && info "已注入开机开启无线 uci-defaults（disabled=0），并确保无线包编入" \
-    || die "无线 uci-defaults 注入失败"
-else
-  rm -f "$REPO_ROOT/port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on"
-  info "开机默认开启无线：已关闭（沿用上游默认，radio 默认 disabled=1）"
-fi
-
-# ---------------------------------------------------------------- 5. 收尾
+# ---------------------------------------------------------------- 4. 收尾
 info "DIY 注入完成。接下来 build.sh -> sync-overlay -> prepare_luci_feeds -> make defconfig"
 cat <<'EOF'
 
 自检清单（编译后可在固件里核对）：
-  1) LuCI「网络 -> 无线」：2.4G / 5G 两个 SSID 默认为「启用」且无加密开放
-     （TYFZA1-2.4G / TYFZA1-5G，encryption=none，无密码）
+  1) 无线：上游 0.9.1-beta 已默认开启双频 WiFi（PonWRT-2.4G / PonWRT-5G，
+     WPA2 密码 88888888），DIY 不改动任何无线配置
   2) LuCI「服务 -> TurboACC 网络加速」：BBR / flow offload / FULLCONE 可用
   3) LuCI「服务 -> UPnP」：miniupnpd 已安装（默认未启用，需在界面勾选开启）
   4) rootfs.squashfs 硬上限 33648640 字节；若超限，先关 UPnP 或 TurboACC fullcone
-  5) 无线驱动是 overlay 私有驱动，刷机后无法用 apk add 补装，务必编译期编入
-  6) 内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 已补进 overlay config-6.18，
+  5) 内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 已补进 overlay config-6.18，
      避免 syncconfig 撞 (NEW) 导致 target/linux 失败；若仍失败，
      用 verbose_build=true 重跑拿 V=s 详细日志再定位
 EOF
