@@ -4,11 +4,13 @@
 #
 # 本脚本做的事（全部为构建期注入，不改上游源码逻辑）：
 #   1. 写 .config：锁定 target/设备，force 需要的包
+#   1b.补齐内核符号：把 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 写进 overlay config-6.18
+#      （上游 0.9.x 漏写，非交互 syncconfig 撞 (NEW) → target/linux 编译失败）
 #   2. UPnP：miniupnpd + luci-app-upnp（官方 feeds）
 #   3. TurboACC：chenmozhijin/turboacc 官方 add_turboacc.sh，--no-sfe
 #      （BBR + flow offload + fullcone），并给 sync-overlay.sh 注入幂等 guard
 #   4. 开机默认开启无线：往 overlay 注入 uci-defaults 脚本，把 2.4G/5G radio
-#      的 disabled 显式设为 0（同时保证无线包编入镜像）
+#      的 disabled 显式设为 0（同时保证无线包编入）
 #
 # 运行位置：仓库根目录（workflow 里在 sources/openwrt 备好之后调用）
 # 调用时机：feeds update 之后、port/scripts/build.sh 之前
@@ -19,7 +21,6 @@
 #   DIY_TURBOACC=1   装载 TurboACC（默认 1）
 #   DIY_UPNP=1       装载 UPnP（默认 1）
 #   DIY_WIFI_ON=1    开机默认开启无线（默认 1）
-#   DIY_FORCE_KERNEL_PATCH=0  排障用：强制保留官方老 952 内核补丁（默认 0=无条件清除，见第 3 段）
 #   DIY_LAN_IP       默认 LAN IP（默认 192.168.1.1，留空不改）
 #   DIY_CONFIG       可选：仓库内的自定义 .config 相对路径
 # ============================================================================
@@ -31,7 +32,6 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 DIY_TURBOACC="${DIY_TURBOACC:-1}"
 DIY_UPNP="${DIY_UPNP:-1}"
 DIY_WIFI_ON="${DIY_WIFI_ON:-1}"
-DIY_FORCE_KERNEL_PATCH="${DIY_FORCE_KERNEL_PATCH:-0}"  # 排障用：=1 强制保留老补丁，默认 0 无条件清除
 DIY_LAN_IP="${DIY_LAN_IP:-192.168.1.1}"
 DIY_CONFIG="${DIY_CONFIG:-}"
 
@@ -47,7 +47,7 @@ die()  { printf '\033[1;31m[DIY-ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 info "源码树: $TREE"
 info "仓库根: $REPO_ROOT"
-info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wifi_on=$DIY_WIFI_ON force_kernel_patch=$DIY_FORCE_KERNEL_PATCH"
+info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wifi_on=$DIY_WIFI_ON"
 
 # ---------------------------------------------------------------- 1. 准备 .config
 # sync-overlay.sh：TYFZA1_CONFIG 非空→覆盖；为空且 .config 非空→保留。
@@ -102,6 +102,30 @@ if [ -n "$DIY_LAN_IP" ] && [ "$DIY_LAN_IP" != "192.168.1.1" ]; then
   fi
 fi
 
+# ------------------------------------------- 1b. 补齐上游漏掉的内核符号（关键修复）
+# 这是"target/linux 阶段编译失败"的真正根因（不是 TurboACC 的 952 补丁）。
+# 209-native-leds.patch 引入 tristate 符号 LEDS_TRIGGER_TYFZA1_USB，
+# 但上游 config-6.18 没写 → 非交互 syncconfig 撞 (NEW) → make Error 1。
+# 必须改【仓库根的 overlay 源】：sync-overlay.sh 用
+#   rsync -a --delete port/overlay/.../rtl9617c/ $TREE/target/linux/rtl9617c/
+# 只改源码树副本会被 --delete 冲掉，所以 overlay 源是决定性的一处。
+add_kconfig_m() {                     # $1=目标文件
+  [ -f "$1" ] || return 1
+  if grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=' "$1"; then return 0; fi   # 幂等
+  printf 'CONFIG_LEDS_TRIGGER_TYFZA1_USB=m\n' >> "$1"
+  info " 已补齐 $1"
+}
+KC_REL=target/linux/rtl9617c/config-6.18
+KC_OVERLAY="$REPO_ROOT/port/overlay/$KC_REL"   # 决定性：overlay 源
+KC_TREE="$TREE/$KC_REL"                        # 顺带写副本，便于本地直接 make
+add_kconfig_m "$KC_OVERLAY" || warn "没找到 $KC_OVERLAY，overlay 结构可能变了"
+add_kconfig_m "$KC_TREE" || true
+if grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=' "$KC_OVERLAY" 2>/dev/null; then
+  info "补齐内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m（kmod-tyfza1-usb-led 需要）"
+else
+  warn "内核符号补齐未生效——sync-overlay 后仍会撞 NEW 符号导致 target/linux 失败"
+fi
+
 # ---------------------------------------------------------------- 2. UPnP
 # miniupnpd + luci-app-upnp 都在官方 packages / luci feed 中。
 # prepare_luci_feeds.sh 会按 .config 里的 =[ym] 自动 feeds install，
@@ -119,21 +143,11 @@ fi
 # ---------------------------------------------------------------- 3. TurboACC
 # --no-sfe：上游已有原生 flowtable 硬件加速，再叠 SFE 抢同一条路径。
 #
-# 【内核补丁冲突说明 —— 编译失败根因】
-# 官方 add_turboacc.sh 会向 target/linux/generic/hack-<内核版本>/ 注入 952 补丁，
-# 该补丁是 2015 年针对老内核写的 conntrack 多注册者实现（nf_conntrack_chain）。
-# 注意：官方脚本里 952 的 cp 在 `if NO_SFE=false` 判断之外，即使 --no-sfe 也会注入，
-# 且给检测到的每个内核版本（这里 6.12 与 6.18）都注入。
-# 本上游锁定内核 6.18.55，在 6.18 内核 prepare 阶段该补丁上下文对不上 →
-# 编译在 target/linux 阶段失败（Hunk FAILED）。
-# 现代内核（>= 5.x）已原生支持 conntrack 多注册者，无需该老补丁。
-#
-# 【重要：无条件清除】
-# 本脚本在官方脚本跑完后【无条件】清除这些内核补丁，不再受任何外部开关影响。
-# 原因：上一版用 DIY_KERNEL_PATCH 开关（默认 0），但 workflow 误传 1 时补丁被保留，
-# 导致重复出现 target/linux 编译失败。为避免此类误操作，改成强制清除、脚本自治。
-# 仅当明确设 DIY_FORCE_KERNEL_PATCH=1（排障）时才保留官方行为。
-# fullcone 依赖的 CONFIG 由 nft-fullcone 的 KCONFIG 在编译期提供。
+# 关于官方脚本注入的 952 conntrack 内核补丁：
+# 之前怀疑它是 target/linux 编译失败的根因，但对比 papatuoni 的成功构建证明
+# 【保留该补丁也能编过】（两边 sources.lock.json 完全相同，都是 6.18.55）。
+# 真正的失败根因是上游 config-6.18 漏了 LED 内核符号，已在第 1b 段补齐。
+# 故这里保留官方脚本原样注入，不再清除任何内核补丁（与已验证成功的配置一致）。
 if [ "$DIY_TURBOACC" = 1 ]; then
   rm -rf "$TREE/package/turboacc"
   curl -fsSL --retry 3 --max-time 120 \
@@ -142,35 +156,6 @@ if [ "$DIY_TURBOACC" = 1 ]; then
   ( cd "$TREE" && bash /tmp/add_turboacc.sh --no-sfe )
   rm -f /tmp/add_turboacc.sh
   [ -d "$TREE/package/turboacc" ] || die "TurboACC 装载失败（package/turboacc 不存在）"
-
-  # 无条件清除官方脚本注入的 952/613/953 内核补丁（老补丁，与 6.18 内核冲突）。
-  # 官方脚本会给每个检测到的内核版本都放一份，所以按通配清理所有版本。
-  # 只有显式 DIY_FORCE_KERNEL_PATCH=1（排障）才跳过清除、保留官方行为。
-  if [ "$DIY_FORCE_KERNEL_PATCH" != 1 ]; then
-    removed=0
-    for p in "$TREE"/target/linux/generic/hack-*/952-*conntrack*.patch \
-             "$TREE"/target/linux/generic/pending-*/613-*tcp_window*.patch \
-             "$TREE"/target/linux/generic/hack-*/953-*shortcut-fe*.patch; do
-      [ -f "$p" ] && { rm -f "$p"; removed=$((removed + 1)); }
-    done
-    # 官方脚本还会向 config-<ver> 追加 "# CONFIG_NF_CONNTRACK_CHAIN_EVENTS is not set"
-    # 之类行；清掉避免与 nft-fullcone KCONFIG 的 =y 冲突。
-    for cf in "$TREE"/target/linux/generic/config-[0-9]*; do
-      [ -f "$cf" ] || continue
-      sed -i -e '/^#\? *CONFIG_NF_CONNTRACK_CHAIN_EVENTS /d' \
-             -e '/^#\? *CONFIG_SHORTCUT_FE /d' "$cf"
-    done
-    # nft-fullcone 的 KCONFIG 写着 CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y，
-    # 但该符号由 952 补丁引入；补丁移除后内核 Kconfig 无此符号，defconfig 会忽略。
-    # 显式去掉这一行更干净，避免个别 OpenWrt 版本对未知 KCONFIG 符号报错。
-    NFT_MK="$TREE/package/turboacc/nft-fullcone/Makefile"
-    if [ -f "$NFT_MK" ]; then
-      sed -i '/CONFIG_NF_CONNTRACK_CHAIN_EVENTS/d' "$NFT_MK"
-    fi
-    info "已无条件清除 $removed 个 TurboACC 老内核补丁（走内核原生 conntrack 多注册者，避免 6.18 Hunk FAILED）"
-  else
-    warn "DIY_FORCE_KERNEL_PATCH=1：保留官方 952 内核补丁——已知会导致 6.18 target/linux 编译失败，仅供排障"
-  fi
 
   force_pkg luci-app-turboacc
   printf '%s\n' \
@@ -250,6 +235,7 @@ cat <<'EOF'
   3) LuCI「服务 -> UPnP」：miniupnpd 已安装（默认未启用，需在界面勾选开启）
   4) rootfs.squashfs 硬上限 33648640 字节；若超限，先关 UPnP 或 TurboACC fullcone
   5) 无线驱动是 overlay 私有驱动，刷机后无法用 apk add 补装，务必编译期编入
-  6) 老 952/613/953 内核补丁已无条件清除（不受外部开关影响），避免 6.18 Hunk FAILED；
-     若仍编译失败，用 verbose_build=true 重跑拿到 V=s 详细日志再定位
+  6) 内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 已补进 overlay config-6.18，
+     避免 syncconfig 撞 (NEW) 导致 target/linux 失败；若仍失败，
+     用 verbose_build=true 重跑拿 V=s 详细日志再定位
 EOF
