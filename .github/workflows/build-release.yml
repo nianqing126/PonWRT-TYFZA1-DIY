@@ -31,10 +31,6 @@ on:
         description: 'Enable Wi-Fi by default at first boot (1=yes, 0=no)'
         required: false
         default: '1'
-      force_kernel_patch:
-        description: 'DEBUG ONLY: keep old 952 kernel patch (1=yes, 0=no). Known to break 6.18 kernel — keep 0'
-        required: false
-        default: '0'
       verbose_build:
         description: 'Build with make V=s for full error logs (slower, huge log)'
         type: boolean
@@ -61,7 +57,6 @@ jobs:
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
       DIY_WIFI_ON: ${{ inputs.diy_wifi_on || '1' }}
-      DIY_FORCE_KERNEL_PATCH: ${{ inputs.force_kernel_patch || '0' }}
       DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -82,6 +77,10 @@ jobs:
           # 若上次把 sync-overlay.sh 注入了 guard，用 git 还原到干净版本（幂等重注入）
           if git ls-files --error-unmatch port/scripts/sync-overlay.sh >/dev/null 2>&1; then
             git checkout -- port/scripts/sync-overlay.sh
+          fi
+          # 还原上次补写的 LED 内核符号，让本次脚本重新幂等补齐（防止残留/替换错误）
+          if git ls-files --error-unmatch port/overlay/target/linux/rtl9617c/config-6.18 >/dev/null 2>&1; then
+            git checkout -- port/overlay/target/linux/rtl9617c/config-6.18
           fi
           echo "Stale DIY leftovers cleaned"
 
@@ -210,9 +209,9 @@ jobs:
           echo "================ BUILD FAILURE DIAGNOSIS ================"
           if [ -f artifacts/build.log ]; then
             echo "----- kernel patch / prepare errors (grep) -----"
-            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|can't find file to patch|target/linux|make.*Error|ERROR:|nft-fullcone|conntrack" artifacts/build.log | tail -60
+            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|can't find file to patch|target/linux|make.*Error|ERROR:|nft-fullcone|conntrack|syncconfig|LEDS_TRIGGER|\(NEW\)" artifacts/build.log | tail -60
             echo "----- context around first Hunk/patch failure -----"
-            first=$(grep -nEi "Hunk #[0-9]+ FAILED|can't find file to patch|patch.*does not apply" artifacts/build.log | head -1 | cut -d: -f1)
+            first=$(grep -nEi "Hunk #[0-9]+ FAILED|can't find file to patch|patch.*does not apply|syncconfig.*Error|\(NEW\)" artifacts/build.log | head -1 | cut -d: -f1)
             if [ -n "$first" ]; then
               sed -n "$((first > 20 ? first - 20 : 1)),$((first + 30))p" artifacts/build.log
             else
@@ -261,6 +260,9 @@ jobs:
           # 核对无线开机启用脚本进了 rootfs 构建清单
           grep -q 'DIY-WIFI-ON' port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on \
             || { echo "::error::无线开机启用脚本缺失"; fail=1; }
+          # 核对关键内核符号已补进 overlay 源（target/linux 失败根因）
+          grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=m' port/overlay/target/linux/rtl9617c/config-6.18 \
+            || { echo "::error::内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 缺失"; fail=1; }
           [ "$fail" -eq 0 ] || exit 1
 
       - name: Package firmware and installer
