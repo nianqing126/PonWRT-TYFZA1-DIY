@@ -5,11 +5,13 @@
 #
 # 背景：OpenWrt 的 wifi-scripts(lib/wifi/mac80211.uc) 首次生成
 # /etc/config/wireless 时，wifi-device/wifi-iface 的 disabled 默认为 1。
-# 上游 board.d/03_wireless 已设置 SSID(2.4G/5G)与国家码(CN)，但没改 disabled，
-# 所以刷机后无线默认是关闭的。本脚本在 uci-defaults 阶段把 disabled 置 0。
+# 上游 board.d/03_wireless 已设置 SSID(2.4G/5G)与国家码(CN)，用 psk2 + 88888888
+# 加密，但没改 disabled，所以刷机后无线默认是关闭的。本脚本在 uci-defaults 阶段：
+#   1) 把 disabled 置 0（默认开启）
+#   2) 把 encryption 改为 none 并删除 key（改成无加密开放网络）
 #
 # uci-defaults 只在首次启动（无 /etc/config/wireless 时）执行，执行完自删；
-# 用户之后手动关闭无线不会被覆盖。
+# 用户之后手动改无线设置不会被覆盖。
 
 [ -f /etc/config/wireless ] || exit 0
 
@@ -19,10 +21,12 @@ for s in $sections; do
     uci -q set "$s.disabled=0"
 done
 
-# 把 default radio 的 wifi-iface disabled 也设为 0（若有）
-iface_secs=$(uci -q show wireless 2>/dev/null | sed -n 's/^\(wireless\.default_radio[0-9]*\)=wifi-iface.*/\1/p')
+# 处理所有 wifi-iface：默认启用 + 改成无加密（开放网络）
+iface_secs=$(uci -q show wireless 2>/dev/null | sed -n 's/^\(wireless\.[^.]*\)=wifi-iface.*/\1/p')
 for s in $iface_secs; do
     uci -q set "$s.disabled=0"
+    uci -q set "$s.encryption=none"
+    uci -q delete "$s.key"
 done
 
 uci -q commit wireless 2>/dev/null || true
