@@ -19,7 +19,7 @@
 #   DIY_TURBOACC=1   装载 TurboACC（默认 1）
 #   DIY_UPNP=1       装载 UPnP（默认 1）
 #   DIY_WIFI_ON=1    开机默认开启无线（默认 1）
-#   DIY_KERNEL_PATCH=0  是否让官方脚本注入 952 内核补丁（默认 0，见第 3 段）
+#   DIY_FORCE_KERNEL_PATCH=0  排障用：强制保留官方老 952 内核补丁（默认 0=无条件清除，见第 3 段）
 #   DIY_LAN_IP       默认 LAN IP（默认 192.168.1.1，留空不改）
 #   DIY_CONFIG       可选：仓库内的自定义 .config 相对路径
 # ============================================================================
@@ -31,7 +31,7 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 DIY_TURBOACC="${DIY_TURBOACC:-1}"
 DIY_UPNP="${DIY_UPNP:-1}"
 DIY_WIFI_ON="${DIY_WIFI_ON:-1}"
-DIY_KERNEL_PATCH="${DIY_KERNEL_PATCH:-0}"   # 默认不注入 952 内核补丁，见第 3 段说明
+DIY_FORCE_KERNEL_PATCH="${DIY_FORCE_KERNEL_PATCH:-0}"  # 排障用：=1 强制保留老补丁，默认 0 无条件清除
 DIY_LAN_IP="${DIY_LAN_IP:-192.168.1.1}"
 DIY_CONFIG="${DIY_CONFIG:-}"
 
@@ -47,7 +47,7 @@ die()  { printf '\033[1;31m[DIY-ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 info "源码树: $TREE"
 info "仓库根: $REPO_ROOT"
-info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wifi_on=$DIY_WIFI_ON"
+info "开关: turboacc=$DIY_TURBOACC upnp=$DIY_UPNP wifi_on=$DIY_WIFI_ON force_kernel_patch=$DIY_FORCE_KERNEL_PATCH"
 
 # ---------------------------------------------------------------- 1. 准备 .config
 # sync-overlay.sh：TYFZA1_CONFIG 非空→覆盖；为空且 .config 非空→保留。
@@ -122,14 +122,18 @@ fi
 # 【内核补丁冲突说明 —— 编译失败根因】
 # 官方 add_turboacc.sh 会向 target/linux/generic/hack-<内核版本>/ 注入 952 补丁，
 # 该补丁是 2015 年针对老内核写的 conntrack 多注册者实现（nf_conntrack_chain）。
-# 本上游锁定内核 6.18.55，且脚本检测到 include/kernel-6.12 与 kernel-6.18 两个版本，
-# 会给两个版本都注入。在 6.18 内核 prepare 阶段，952 补丁上下文对不上 →
-# 编译在 target/linux 阶段 ~20 秒内失败（Hunk FAILED）。
+# 注意：官方脚本里 952 的 cp 在 `if NO_SFE=false` 判断之外，即使 --no-sfe 也会注入，
+# 且给检测到的每个内核版本（这里 6.12 与 6.18）都注入。
+# 本上游锁定内核 6.18.55，在 6.18 内核 prepare 阶段该补丁上下文对不上 →
+# 编译在 target/linux 阶段失败（Hunk FAILED）。
 # 现代内核（>= 5.x）已原生支持 conntrack 多注册者，无需该老补丁。
-# 因此默认（DIY_KERNEL_PATCH=0）在官方脚本跑完后清除这些内核补丁，
-# 仅保留 TurboACC 的 package + .config 开关，fullcone 依赖的 CONFIG 由
-# nft-fullcone 的 KCONFIG（CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y）在编译期提供。
-# 若你的内核确实需要该补丁，设 DIY_KERNEL_PATCH=1 恢复官方行为（可能编译失败）。
+#
+# 【重要：无条件清除】
+# 本脚本在官方脚本跑完后【无条件】清除这些内核补丁，不再受任何外部开关影响。
+# 原因：上一版用 DIY_KERNEL_PATCH 开关（默认 0），但 workflow 误传 1 时补丁被保留，
+# 导致重复出现 target/linux 编译失败。为避免此类误操作，改成强制清除、脚本自治。
+# 仅当明确设 DIY_FORCE_KERNEL_PATCH=1（排障）时才保留官方行为。
+# fullcone 依赖的 CONFIG 由 nft-fullcone 的 KCONFIG 在编译期提供。
 if [ "$DIY_TURBOACC" = 1 ]; then
   rm -rf "$TREE/package/turboacc"
   curl -fsSL --retry 3 --max-time 120 \
@@ -139,9 +143,10 @@ if [ "$DIY_TURBOACC" = 1 ]; then
   rm -f /tmp/add_turboacc.sh
   [ -d "$TREE/package/turboacc" ] || die "TurboACC 装载失败（package/turboacc 不存在）"
 
-  # 默认清除官方脚本注入的 952 内核补丁（老补丁，与 6.18 内核冲突）。
+  # 无条件清除官方脚本注入的 952/613/953 内核补丁（老补丁，与 6.18 内核冲突）。
   # 官方脚本会给每个检测到的内核版本都放一份，所以按通配清理所有版本。
-  if [ "$DIY_KERNEL_PATCH" != 1 ]; then
+  # 只有显式 DIY_FORCE_KERNEL_PATCH=1（排障）才跳过清除、保留官方行为。
+  if [ "$DIY_FORCE_KERNEL_PATCH" != 1 ]; then
     removed=0
     for p in "$TREE"/target/linux/generic/hack-*/952-*conntrack*.patch \
              "$TREE"/target/linux/generic/pending-*/613-*tcp_window*.patch \
@@ -155,16 +160,16 @@ if [ "$DIY_TURBOACC" = 1 ]; then
       sed -i -e '/^#\? *CONFIG_NF_CONNTRACK_CHAIN_EVENTS /d' \
              -e '/^#\? *CONFIG_SHORTCUT_FE /d' "$cf"
     done
-    # nft-fullcone 的 KCONFIG 仍写着 CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y，
+    # nft-fullcone 的 KCONFIG 写着 CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y，
     # 但该符号由 952 补丁引入；补丁移除后内核 Kconfig 无此符号，defconfig 会忽略。
     # 显式去掉这一行更干净，避免个别 OpenWrt 版本对未知 KCONFIG 符号报错。
     NFT_MK="$TREE/package/turboacc/nft-fullcone/Makefile"
     if [ -f "$NFT_MK" ]; then
       sed -i '/CONFIG_NF_CONNTRACK_CHAIN_EVENTS/d' "$NFT_MK"
     fi
-    info "已清除 $removed 个 TurboACC 老内核补丁（DIY_KERNEL_PATCH=0，走内核原生 conntrack 多注册者）"
+    info "已无条件清除 $removed 个 TurboACC 老内核补丁（走内核原生 conntrack 多注册者，避免 6.18 Hunk FAILED）"
   else
-    warn "DIY_KERNEL_PATCH=1：保留官方 952 内核补丁（老补丁，6.18 内核可能 Hunk FAILED）"
+    warn "DIY_FORCE_KERNEL_PATCH=1：保留官方 952 内核补丁——已知会导致 6.18 target/linux 编译失败，仅供排障"
   fi
 
   force_pkg luci-app-turboacc
@@ -245,6 +250,6 @@ cat <<'EOF'
   3) LuCI「服务 -> UPnP」：miniupnpd 已安装（默认未启用，需在界面勾选开启）
   4) rootfs.squashfs 硬上限 33648640 字节；若超限，先关 UPnP 或 TurboACC fullcone
   5) 无线驱动是 overlay 私有驱动，刷机后无法用 apk add 补装，务必编译期编入
-  6) 若编译在 target/linux 阶段失败：默认已清除老 952 内核补丁；
-     确认是补丁问题就保持 DIY_KERNEL_PATCH=0，并用 verbose_build=true 看细节
+  6) 老 952/613/953 内核补丁已无条件清除（不受外部开关影响），避免 6.18 Hunk FAILED；
+     若仍编译失败，用 verbose_build=true 重跑拿到 V=s 详细日志再定位
 EOF
