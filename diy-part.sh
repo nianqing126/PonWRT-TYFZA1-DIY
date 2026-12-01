@@ -19,6 +19,7 @@
 #   DIY_TURBOACC=1   装载 TurboACC（默认 1）
 #   DIY_UPNP=1       装载 UPnP（默认 1）
 #   DIY_WIFI_ON=1    开机默认开启无线（默认 1）
+#   DIY_KERNEL_PATCH=0  是否让官方脚本注入 952 内核补丁（默认 0，见第 3 段）
 #   DIY_LAN_IP       默认 LAN IP（默认 192.168.1.1，留空不改）
 #   DIY_CONFIG       可选：仓库内的自定义 .config 相对路径
 # ============================================================================
@@ -30,6 +31,7 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 DIY_TURBOACC="${DIY_TURBOACC:-1}"
 DIY_UPNP="${DIY_UPNP:-1}"
 DIY_WIFI_ON="${DIY_WIFI_ON:-1}"
+DIY_KERNEL_PATCH="${DIY_KERNEL_PATCH:-0}"   # 默认不注入 952 内核补丁，见第 3 段说明
 DIY_LAN_IP="${DIY_LAN_IP:-192.168.1.1}"
 DIY_CONFIG="${DIY_CONFIG:-}"
 
@@ -116,6 +118,18 @@ fi
 
 # ---------------------------------------------------------------- 3. TurboACC
 # --no-sfe：上游已有原生 flowtable 硬件加速，再叠 SFE 抢同一条路径。
+#
+# 【内核补丁冲突说明 —— 编译失败根因】
+# 官方 add_turboacc.sh 会向 target/linux/generic/hack-<内核版本>/ 注入 952 补丁，
+# 该补丁是 2015 年针对老内核写的 conntrack 多注册者实现（nf_conntrack_chain）。
+# 本上游锁定内核 6.18.55，且脚本检测到 include/kernel-6.12 与 kernel-6.18 两个版本，
+# 会给两个版本都注入。在 6.18 内核 prepare 阶段，952 补丁上下文对不上 →
+# 编译在 target/linux 阶段 ~20 秒内失败（Hunk FAILED）。
+# 现代内核（>= 5.x）已原生支持 conntrack 多注册者，无需该老补丁。
+# 因此默认（DIY_KERNEL_PATCH=0）在官方脚本跑完后清除这些内核补丁，
+# 仅保留 TurboACC 的 package + .config 开关，fullcone 依赖的 CONFIG 由
+# nft-fullcone 的 KCONFIG（CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y）在编译期提供。
+# 若你的内核确实需要该补丁，设 DIY_KERNEL_PATCH=1 恢复官方行为（可能编译失败）。
 if [ "$DIY_TURBOACC" = 1 ]; then
   rm -rf "$TREE/package/turboacc"
   curl -fsSL --retry 3 --max-time 120 \
@@ -124,6 +138,34 @@ if [ "$DIY_TURBOACC" = 1 ]; then
   ( cd "$TREE" && bash /tmp/add_turboacc.sh --no-sfe )
   rm -f /tmp/add_turboacc.sh
   [ -d "$TREE/package/turboacc" ] || die "TurboACC 装载失败（package/turboacc 不存在）"
+
+  # 默认清除官方脚本注入的 952 内核补丁（老补丁，与 6.18 内核冲突）。
+  # 官方脚本会给每个检测到的内核版本都放一份，所以按通配清理所有版本。
+  if [ "$DIY_KERNEL_PATCH" != 1 ]; then
+    removed=0
+    for p in "$TREE"/target/linux/generic/hack-*/952-*conntrack*.patch \
+             "$TREE"/target/linux/generic/pending-*/613-*tcp_window*.patch \
+             "$TREE"/target/linux/generic/hack-*/953-*shortcut-fe*.patch; do
+      [ -f "$p" ] && { rm -f "$p"; removed=$((removed + 1)); }
+    done
+    # 官方脚本还会向 config-<ver> 追加 "# CONFIG_NF_CONNTRACK_CHAIN_EVENTS is not set"
+    # 之类行；清掉避免与 nft-fullcone KCONFIG 的 =y 冲突。
+    for cf in "$TREE"/target/linux/generic/config-[0-9]*; do
+      [ -f "$cf" ] || continue
+      sed -i -e '/^#\? *CONFIG_NF_CONNTRACK_CHAIN_EVENTS /d' \
+             -e '/^#\? *CONFIG_SHORTCUT_FE /d' "$cf"
+    done
+    # nft-fullcone 的 KCONFIG 仍写着 CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y，
+    # 但该符号由 952 补丁引入；补丁移除后内核 Kconfig 无此符号，defconfig 会忽略。
+    # 显式去掉这一行更干净，避免个别 OpenWrt 版本对未知 KCONFIG 符号报错。
+    NFT_MK="$TREE/package/turboacc/nft-fullcone/Makefile"
+    if [ -f "$NFT_MK" ]; then
+      sed -i '/CONFIG_NF_CONNTRACK_CHAIN_EVENTS/d' "$NFT_MK"
+    fi
+    info "已清除 $removed 个 TurboACC 老内核补丁（DIY_KERNEL_PATCH=0，走内核原生 conntrack 多注册者）"
+  else
+    warn "DIY_KERNEL_PATCH=1：保留官方 952 内核补丁（老补丁，6.18 内核可能 Hunk FAILED）"
+  fi
 
   force_pkg luci-app-turboacc
   printf '%s\n' \
@@ -197,10 +239,12 @@ info "DIY 注入完成。接下来 build.sh -> sync-overlay -> prepare_luci_feed
 cat <<'EOF'
 
 自检清单（编译后可在固件里核对）：
-  1) LuCI「网络 -> 无线」：2.4G / 5G 两个 SSID 默认为「启用」状态
-     （TYFZA1-2.4G / TYFZA1-5G，密码 88888888，来自上游 03_wireless）
-  2) LuCI「服务 -> TurboACC 网络加速」：BBR / _flow offload / FULLCONE 可用
+  1) LuCI「网络 -> 无线」：2.4G / 5G 两个 SSID 默认为「启用」且无加密开放
+     （TYFZA1-2.4G / TYFZA1-5G，encryption=none，无密码）
+  2) LuCI「服务 -> TurboACC 网络加速」：BBR / flow offload / FULLCONE 可用
   3) LuCI「服务 -> UPnP」：miniupnpd 已安装（默认未启用，需在界面勾选开启）
   4) rootfs.squashfs 硬上限 33648640 字节；若超限，先关 UPnP 或 TurboACC fullcone
   5) 无线驱动是 overlay 私有驱动，刷机后无法用 apk add 补装，务必编译期编入
+  6) 若编译在 target/linux 阶段失败：默认已清除老 952 内核补丁；
+     确认是补丁问题就保持 DIY_KERNEL_PATCH=0，并用 verbose_build=true 看细节
 EOF
