@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# DIY-WIFI-ON
+# 开机首次配置时把所有无线 radio 显式启用。
+#
+# 背景：OpenWrt 的 wifi-scripts(lib/wifi/mac80211.uc) 首次生成
+# /etc/config/wireless 时，wifi-device/wifi-iface 的 disabled 默认为 1。
+# 上游 board.d/03_wireless 已设置 SSID(2.4G/5G)与国家码(CN)，但没改 disabled，
+# 所以刷机后无线默认是关闭的。本脚本在 uci-defaults 阶段把 disabled 置 0。
+#
+# uci-defaults 只在首次启动（无 /etc/config/wireless 时）执行，执行完自删；
+# 用户之后手动关闭无线不会被覆盖。
+
+[ -f /etc/config/wireless ] || exit 0
+
+# 把所有 wifi-device 的 disabled 设为 0
+sections=$(uci -q show wireless 2>/dev/null | sed -n 's/^\(wireless\.[^.]*\)=wifi-device.*/\1/p')
+for s in $sections; do
+    uci -q set "$s.disabled=0"
+done
+
+# 把 default radio 的 wifi-iface disabled 也设为 0（若有）
+iface_secs=$(uci -q show wireless 2>/dev/null | sed -n 's/^\(wireless\.default_radio[0-9]*\)=wifi-iface.*/\1/p')
+for s in $iface_secs; do
+    uci -q set "$s.disabled=0"
+done
+
+uci -q commit wireless 2>/dev/null || true
+
+# 开机阶段拉起无线（firstboot 时 netifd 通常也会拉，这里保险一次）
+if command -v wifi >/dev/null 2>&1; then
+    wifi up >/dev/null 2>&1 || true
+fi
+
+exit 0
