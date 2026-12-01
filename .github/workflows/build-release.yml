@@ -27,6 +27,10 @@ on:
         description: 'Include UPnP (1=yes, 0=no)'
         required: false
         default: '1'
+      diy_wlan_drivers:
+        description: 'Force-build Wi-Fi drivers/wifi-scripts (1=yes; 0 may drop the wireless menu)'
+        required: false
+        default: '1'
       verbose_build:
         description: 'Build with make V=s for full error logs (slower, huge log)'
         type: boolean
@@ -52,6 +56,7 @@ jobs:
       TYFZA1_CONFIG: ''
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
+      DIY_WLAN_DRIVERS: ${{ inputs.diy_wlan_drivers || '1' }}
       DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -238,8 +243,8 @@ jobs:
       # 注意符号形式差异：
       #   - miniupnpd 用 variant 机制，实际符号是 CONFIG_PACKAGE_miniupnpd-nftables=y
       #     （没有裸的 CONFIG_PACKAGE_miniupnpd=y），故用「符号前缀」宽松匹配
-      #   - 无线驱动（kmod-rtl-ax-ap 等）已由上游 0.9.1-beta 默认开启 WiFi 时编入，
-      #     不再属于 DIY 注入，故不在本自检范围内
+      #   - 无线驱动（kmod-rtl-ax-ap 等）在 .config 是 =m，也用同一宽松匹配；
+      #     这些包缺失会导致 LuCI 无线菜单消失、没有无线信号（2026-12-01 实测）
       - name: Verify DIY packages actually built
         run: |
           set -eu
@@ -257,6 +262,12 @@ jobs:
           }
           if [ "$DIY_UPNP" = 1 ]; then check 'miniupnpd' miniupnpd-nftables; fi
           if [ "$DIY_TURBOACC" = 1 ]; then check 'luci-app-turboacc' luci-app-turboacc; fi
+          # 无线栈：缺任意一个都会导致无线菜单消失 / 无信号（编译成功但固件不可用）
+          if [ "$DIY_WLAN_DRIVERS" = 1 ]; then
+            check 'kmod-rtl-ax-ap' kmod-rtl-ax-ap
+            check 'wifi-scripts' wifi-scripts
+            check 'wpad-mbedtls' wpad-mbedtls
+          fi
           # 核对关键内核符号已补进 overlay 源（target/linux 失败根因）
           grep -q '^CONFIG_LEDS_TRIGGER_TYFZA1_USB=m' port/overlay/target/linux/rtl9617c/config-6.18 \
             || { echo "::error::内核符号 CONFIG_LEDS_TRIGGER_TYFZA1_USB=m 缺失"; fail=1; }
