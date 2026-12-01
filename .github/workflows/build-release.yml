@@ -31,6 +31,15 @@ on:
         description: 'Enable Wi-Fi by default at first boot (1=yes, 0=no)'
         required: false
         default: '1'
+      diy_kernel_patch:
+        description: 'TurboACC: inject old 952 kernel patch (1=yes, 0=no; keep 0, old patch breaks 6.18 kernel)'
+        required: false
+        default: '0'
+      verbose_build:
+        description: 'Build with make V=s for full error logs (slower, huge log)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -52,12 +61,29 @@ jobs:
       DIY_TURBOACC: ${{ inputs.diy_turboacc || '1' }}
       DIY_UPNP: ${{ inputs.diy_upnp || '1' }}
       DIY_WIFI_ON: ${{ inputs.diy_wifi_on || '1' }}
+      DIY_KERNEL_PATCH: ${{ inputs.diy_kernel_patch || '0' }}
       DIY_CONFIG: configs/tyfza1-diy.config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # DIY 层是幂等注入，但同一工作树重复构建时残留的旧补丁/标记/包会干扰。
+      # Actions 每次是全新 runner，本步骤只在「复用工作树/自建 runner」时起作用。
+      - name: Clean stale DIY leftovers
+        run: |
+          set -eu
+          echo "Cleaning stale DIY artifacts from previous runs (if any)"
+          # 上游 sync-overlay.sh 若被上次注入过 guard，先还原标记文件，让本次重新判定
+          rm -f sources/openwrt/.diy-turboacc-active 2>/dev/null || true
+          rm -rf sources/openwrt/package/turboacc 2>/dev/null || true
+          rm -f port/overlay/target/linux/rtl9617c/base-files/etc/uci-defaults/99-tyfza1-diy-wireless-on 2>/dev/null || true
+          # 若上次把 sync-overlay.sh 注入了 guard，用 git 还原到干净版本（幂等重注入）
+          if git ls-files --error-unmatch port/scripts/sync-overlay.sh >/dev/null 2>&1; then
+            git checkout -- port/scripts/sync-overlay.sh
+          fi
+          echo "Stale DIY leftovers cleaned"
 
       - name: Check release source
         if: ${{ !inputs.build_only }}
@@ -167,7 +193,30 @@ jobs:
         run: |
           set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
+          # build.sh 只接受 <tree> [jobs] 两个参数，内部固定调用 make -j"$JOBS" world；
+          # V=s 通过环境变量传给 GNU make，等价于 make V=s（详细日志）。
+          if [ "${{ inputs.verbose_build }}" = "true" ]; then
+            export V=s
+            echo "::notice::verbose build enabled (make V=s) — log will be very large"
+          fi
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
+
+      # 构建失败时自动摘录内核补丁/编译错误，省去手动翻几万行日志
+      - name: Diagnose build failure
+        if: failure()
+        run: |
+          set +e
+          echo "================ BUILD FAILURE DIAGNOSIS ================"
+          if [ -f artifacts/build.log ]; then
+            echo "----- patch apply errors -----"
+            grep -nEi "Hunk #[0-9]+ FAILED|patch.*(failed|does not apply)|apply.*patch|Reversed \(or previously applied\)|ERROR: target/linux|make.*Error" artifacts/build.log | tail -40
+            echo "----- last 60 lines -----"
+            tail -60 artifacts/build.log
+          else
+            echo "no build.log found"
+          fi
+          echo "========================================================"
+          echo "If no patch detail above, re-run with verbose_build=true (make V=s)."
 
       - name: Verify built board variants
         run: |
