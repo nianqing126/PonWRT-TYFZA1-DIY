@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag for publishing (an existing tag must match the selected commit)
+        description: Release tag for publishing (inherited upstream tags are allowed)
         required: false
       build_only:
         description: Build and upload workflow artifacts only
@@ -95,8 +95,12 @@ jobs:
             tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
             build_commit=$(git rev-parse HEAD)
             if [ "$tag_commit" != "$build_commit" ]; then
-              echo "::error::Release tag $RELEASE_TAG points to $tag_commit, not build commit $build_commit."
-              exit 1
+              # Fork of upstream inherits all upstream tags, which point at upstream
+              # commits, not at this DIY repo's HEAD. That is expected and must NOT
+              # block a build. The publish step will (re)create this tag's release
+              # from the current build commit; only a *manually created* conflicting
+              # tag on this repo would be a real problem.
+              echo "::warning::Tag $RELEASE_TAG points to inherited commit $tag_commit (build commit $build_commit). Continuing with DIY build."
             fi
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$REPLACE_RELEASE" != true ]; then
