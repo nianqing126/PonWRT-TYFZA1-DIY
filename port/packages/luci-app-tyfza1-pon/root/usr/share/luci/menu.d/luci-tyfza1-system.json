@@ -1,8 +1,0 @@
-{
-  "admin/system/cpu": {
-    "title": "CPU 频率",
-    "order": 15,
-    "action": {"type": "view", "path": "system/tyfza1-cpu"},
-    "depends": {"acl": ["luci-tyfza1-cpu"]}
-  }
-}

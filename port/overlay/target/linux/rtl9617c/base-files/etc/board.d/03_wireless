@@ -1,9 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
-. /lib/functions/uci-defaults.sh
-
-board_config_update
-ucidef_set_country "CN"
-ucidef_set_wireless 2g 'TYFZA1-2.4G' psk2 '88888888'
-ucidef_set_wireless 5g 'TYFZA1-5G' psk2 '88888888'
-board_config_flush
